@@ -1,9 +1,11 @@
-import type { ApiKeyEntry } from '../types';
+import type { ApiKeyEntry, RateLimitSnapshot } from '../types';
 
 export interface KeyFailureInfo {
   statusCode?: number;
   retryAfterMs?: number;
   message: string;
+  noVision?: boolean;
+  rateLimit?: RateLimitSnapshot | null;
 }
 
 const DEFAULT_COOLDOWN_MS = 45_000;
@@ -27,16 +29,20 @@ export class ApiKeyPool {
     this.entries = entries.map((entry) => {
       const prev = prevById.get(entry.id);
       if (!prev) return { ...entry };
+      const identityChanged = prev.apiKey !== entry.apiKey || prev.model !== entry.model;
       return {
         ...entry,
-        status: prev.apiKey === entry.apiKey ? prev.status : 'ready',
-        cooldownUntil: prev.apiKey === entry.apiKey ? prev.cooldownUntil : null,
+        status: identityChanged ? 'ready' : prev.status,
+        cooldownUntil: identityChanged ? null : prev.cooldownUntil,
+        rateLimit: identityChanged ? null : (entry.rateLimit ?? prev.rateLimit),
       };
     });
   }
 
   getEnabledCount(): number {
-    return this.entries.filter((e) => e.enabled && e.apiKey.trim().length > 0).length;
+    return this.entries.filter(
+      (e) => e.enabled && e.apiKey.trim().length > 0 && e.status !== 'invalid' && e.status !== 'no-vision',
+    ).length;
   }
 
   getUsableCount(now = Date.now()): number {
@@ -46,7 +52,14 @@ export class ApiKeyPool {
   getNextWaitMs(now = Date.now()): number | null {
     let minWait: number | null = null;
     for (const entry of this.entries) {
-      if (!entry.enabled || !entry.apiKey.trim() || entry.status === 'invalid') continue;
+      if (
+        !entry.enabled ||
+        !entry.apiKey.trim() ||
+        entry.status === 'invalid' ||
+        entry.status === 'no-vision'
+      ) {
+        continue;
+      }
       if (entry.cooldownUntil !== null && entry.cooldownUntil > now) {
         const wait = entry.cooldownUntil - now;
         if (minWait === null || wait < minWait) minWait = wait;
@@ -57,7 +70,7 @@ export class ApiKeyPool {
 
   private isUsable(entry: ApiKeyEntry, now: number): boolean {
     if (!entry.enabled || !entry.apiKey.trim()) return false;
-    if (entry.status === 'invalid') return false;
+    if (entry.status === 'invalid' || entry.status === 'no-vision') return false;
     if (entry.status === 'cooldown' && entry.cooldownUntil !== null && entry.cooldownUntil > now) {
       return false;
     }
@@ -99,13 +112,21 @@ export class ApiKeyPool {
     }
   }
 
-  markSuccess(keyId: string): void {
+  updateRateLimit(keyId: string, snapshot: RateLimitSnapshot | null | undefined): void {
+    if (!snapshot) return;
+    const entry = this.entries.find((e) => e.id === keyId);
+    if (!entry) return;
+    entry.rateLimit = snapshot;
+  }
+
+  markSuccess(keyId: string, rateLimit?: RateLimitSnapshot | null): void {
     const entry = this.entries.find((e) => e.id === keyId);
     if (!entry) return;
     entry.status = 'ready';
     entry.cooldownUntil = null;
     entry.lastError = null;
     entry.successCount += 1;
+    if (rateLimit) entry.rateLimit = rateLimit;
   }
 
   markFailure(keyId: string, failure: KeyFailureInfo, now = Date.now()): void {
@@ -113,6 +134,13 @@ export class ApiKeyPool {
     if (!entry) return;
     entry.errorCount += 1;
     entry.lastError = failure.message;
+    if (failure.rateLimit) entry.rateLimit = failure.rateLimit;
+
+    if (failure.noVision) {
+      entry.status = 'no-vision';
+      entry.cooldownUntil = null;
+      return;
+    }
 
     if (failure.statusCode === 401 || failure.statusCode === 403) {
       entry.status = 'invalid';

@@ -11,6 +11,20 @@ export function SpecsStrip({ open, settings, onUpdateSettings }: SpecsStripProps
 
   const minTitle = Math.min(settings.minTitleLength, settings.maxTitleLength);
   const maxTitle = Math.max(settings.minTitleLength, settings.maxTitleLength);
+  const isAdobePresetActive =
+    settings.platform === 'adobe' &&
+    minTitle === 40 &&
+    maxTitle === 70 &&
+    settings.keywordsCount === 49;
+
+  function applyAdobePreset() {
+    onUpdateSettings({
+      platform: 'adobe',
+      minTitleLength: 40,
+      maxTitleLength: 70,
+      keywordsCount: 49,
+    });
+  }
 
   return (
     <section
@@ -18,6 +32,20 @@ export function SpecsStrip({ open, settings, onUpdateSettings }: SpecsStripProps
       className="border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]"
     >
       <div className="mx-auto flex w-full max-w-[1200px] flex-col gap-5 px-4 py-4 sm:px-6">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-3">
+          <p className="text-xs text-[var(--ink-subtle)]">
+            Adobe Stock spec: filename max 30 chars (must match uploaded file), title 70 chars SEO (200 max), keywords max 49.
+          </p>
+          <button
+            type="button"
+            onClick={applyAdobePreset}
+            disabled={isAdobePresetActive}
+            className="min-h-[44px] shrink-0 rounded-[6px] border border-[var(--border-control)] bg-[var(--bg-elevated)] px-3 text-xs font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] sm:min-h-[36px]"
+          >
+            {isAdobePresetActive ? 'Adobe defaults active' : 'Apply Adobe defaults'}
+          </button>
+        </div>
+
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <div>
             <div className="mb-1 flex items-center justify-between gap-2">

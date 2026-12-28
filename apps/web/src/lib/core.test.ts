@@ -8,7 +8,16 @@ import {
 import { ApiKeyPool, parseRetryAfterMs } from './keyPool';
 import { parseMetadataResponse, sanitizeKeywords, sanitizeTitle } from './metadataEngine';
 import { DEFAULT_SETTINGS } from './storage';
-import { buildGeminiThinkingConfig, isLikelyFreeModel, sortModelsFreeFirst } from './providers';
+import {
+  buildGeminiThinkingConfig,
+  extractRateLimitSnapshot,
+  filterAndMapVisionModels,
+  formatRateLimitSummary,
+  isLikelyFreeModel,
+  isModelIncompatibleError,
+  sortModelsFreeFirst,
+} from './providers';
+import { sortAssetsFailedFirst } from './assetOrder';
 import type { ApiKeyEntry, AssetItem } from '../types';
 
 function makeAsset(overrides: Partial<AssetItem> = {}): AssetItem {
@@ -206,5 +215,118 @@ describe('metadataEngine sanitization and parsing', () => {
     expect(gemSorted[0]).toBe('gemini-3.5-flash-lite');
     expect(gemSorted[1]).toBe('gemini-3.1-flash-lite');
     expect(gemSorted[2]).toBe('gemma-4-26b-a4b-it');
+  });
+
+  it('filters out text-only models across OpenRouter, Mistral, Groq, and Gemini', () => {
+    const orRes = filterAndMapVisionModels('openrouter', [
+      {
+        id: 'openrouter/free',
+        context_length: 131072,
+        architecture: { input_modalities: ['text'] },
+      },
+      {
+        id: 'meta-llama/text-only:free',
+        context_length: 65536,
+        architecture: { input_modalities: ['text'] },
+      },
+      {
+        id: 'qwen/qwen2.5-vl-72b:free',
+        context_length: 131072,
+        architecture: { input_modalities: ['text', 'image'] },
+        pricing: { prompt: '0', completion: '0' },
+      },
+    ]);
+    expect(orRes.models.map((m) => m.id)).toEqual([
+      'openrouter/free',
+      'qwen/qwen2.5-vl-72b:free',
+    ]);
+    expect(orRes.filteredOutCount).toBe(1);
+    expect(orRes.models[1].isFree).toBe(true);
+    expect(orRes.models[1].contextLength).toBe(131072);
+
+    const mistralRes = filterAndMapVisionModels('mistral', [
+      { id: 'open-mistral-7b', capabilities: { vision: false } },
+      { id: 'pixtral-12b-2409', capabilities: { vision: true }, max_context_length: 131072 },
+    ]);
+    expect(mistralRes.models.map((m) => m.id)).toEqual(['pixtral-12b-2409']);
+    expect(mistralRes.filteredOutCount).toBe(1);
+
+    const groqRes = filterAndMapVisionModels('groq', [
+      { id: 'openai/gpt-oss-120b', context_window: 131072 },
+      { id: 'llama-3.3-70b-versatile', context_window: 131072 },
+      { id: 'whisper-large-v3' },
+      { id: 'qwen/qwen3.8-27b', context_window: 131072 },
+    ]);
+    expect(groqRes.models.map((m) => m.id)).toEqual(['qwen/qwen3.8-27b']);
+    expect(groqRes.filteredOutCount).toBe(3);
+    expect(groqRes.models[0].limitNote).toBe('low free TPM');
+
+    const gemRes = filterAndMapVisionModels('gemini', [
+      { name: 'models/gemini-3.5-flash-lite', supportedGenerationMethods: ['generateContent'], inputTokenLimit: 1048576 },
+      { name: 'models/text-embedding-004', supportedGenerationMethods: ['embedContent'] },
+      { name: 'models/gemini-2.5-flash-tts', supportedGenerationMethods: ['generateContent'] },
+    ]);
+    expect(gemRes.models.map((m) => m.id)).toEqual(['gemini-3.5-flash-lite']);
+    expect(gemRes.filteredOutCount).toBe(2);
+
+    const customRes = filterAndMapVisionModels('custom', [
+      { id: 'my-local-model' },
+      { id: 'llava:latest' },
+    ]);
+    expect(customRes.models).toHaveLength(2);
+  });
+
+  it('detects text-only errors and pauses the key from round-robin', () => {
+    expect(isModelIncompatibleError(400, 'messages[0].content must be a string')).toBe(true);
+    expect(isModelIncompatibleError(400, 'This model does not support image inputs')).toBe(true);
+    expect(isModelIncompatibleError(429, 'Rate limit exceeded')).toBe(false);
+
+    const pool = new ApiKeyPool([makeKey('1'), makeKey('2')]);
+    pool.markFailure('1', {
+      statusCode: 400,
+      noVision: true,
+      message: 'Text-only model',
+    });
+    expect(pool.snapshot()[0].status).toBe('no-vision');
+    expect(pool.getEnabledCount()).toBe(1);
+    expect(pool.acquireNext(1000)?.id).toBe('2');
+    expect(pool.acquireNext(1000)?.id).toBe('2');
+
+    // Switching the model ID resets the key back to ready.
+    const next = pool.snapshot();
+    next[0].model = 'qwen/qwen3.8-27b';
+    pool.updateEntries(next);
+    expect(pool.snapshot()[0].status).toBe('ready');
+  });
+
+  it('extracts rate limit info from headers and Groq error messages', () => {
+    const headers = new Headers({
+      'x-ratelimit-limit-requests': '100',
+      'x-ratelimit-remaining-requests': '94',
+      'x-ratelimit-limit-tokens': '7000',
+      'x-ratelimit-remaining-tokens': '4626',
+    });
+    const rl = extractRateLimitSnapshot(headers, undefined, 1000);
+    expect(formatRateLimitSummary(rl)).toBe('req 94/100 / tok 4.6k/7k');
+
+    const groqRl = extractRateLimitSnapshot(
+      null,
+      'Rate limit reached for model on input tokens per minute (ITPM): Limit 7000, Used 6014, Requested 2374.',
+      2000,
+    );
+    expect(formatRateLimitSummary(groqRl)).toBe('ITPM 6014/7000');
+  });
+});
+
+describe('sortAssetsFailedFirst', () => {
+  it('pins failed items to top while preserving relative order and original array', () => {
+    const a1 = makeAsset({ id: '1', status: 'done' });
+    const a2 = makeAsset({ id: '2', status: 'error' });
+    const a3 = makeAsset({ id: '3', status: 'queued' });
+    const a4 = makeAsset({ id: '4', status: 'error' });
+    const original = [a1, a2, a3, a4];
+    const sorted = sortAssetsFailedFirst(original);
+    expect(sorted.map((a) => a.id)).toEqual(['2', '4', '3', '1']);
+    expect(original.map((a) => a.id)).toEqual(['1', '2', '3', '4']);
   });
 });

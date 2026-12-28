@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import type { ProviderPresetId } from '../types';
-import { isLikelyFreeModel } from '../lib/providers';
+import type { ModelOption, ProviderPresetId } from '../types';
+import { formatContextLength, getProviderPreset, isLikelyFreeModel } from '../lib/providers';
 import { RefreshIcon } from './Icons';
 
 interface ModelPickerProps {
@@ -9,7 +9,7 @@ interface ModelPickerProps {
   hideLabel?: boolean;
   provider: ProviderPresetId;
   value: string;
-  models: string[];
+  models: ModelOption[];
   fetching: boolean;
   onChange: (next: string) => void;
   onFetch: () => void;
@@ -61,8 +61,9 @@ export function ModelPicker({
 
   const trimmedQuery = query.trim().toLowerCase();
   const filtered = trimmedQuery
-    ? models.filter((m) => m.toLowerCase().includes(trimmedQuery))
+    ? models.filter((m) => m.id.toLowerCase().includes(trimmedQuery))
     : models;
+  const preset = getProviderPreset(provider);
 
   const heightCls = compact ? 'min-h-[38px]' : 'min-h-[44px]';
   const inputBg = compact ? 'bg-[var(--bg-base)]' : 'bg-[var(--bg-elevated)]';
@@ -137,40 +138,76 @@ export function ModelPicker({
           ) : (
             <ul role="listbox" aria-label={`Models for ${label}`} className="max-h-56 overflow-y-auto">
               {filtered.map((item) => {
-                const isFree = isLikelyFreeModel(provider, item);
-                const selected = item === value;
+                const isFree = item.isFree ?? isLikelyFreeModel(provider, item.id);
+                const ctxLabel = formatContextLength(item.contextLength);
+                const selected = item.id === value;
                 return (
-                  <li key={item}>
+                  <li key={item.id}>
                     <button
                       type="button"
                       role="option"
                       aria-selected={selected}
                       onClick={() => {
-                        onChange(item);
+                        onChange(item.id);
                         setOpen(false);
                       }}
-                      className={`font-mono-tabular flex min-h-[36px] w-full items-center justify-between gap-3 rounded-[5px] px-2.5 py-1.5 text-left text-xs ${
+                      className={`font-mono-tabular flex min-h-[44px] w-full items-center justify-between gap-2 rounded-[5px] px-2.5 py-1.5 text-left text-xs sm:min-h-[36px] ${
                         selected
                           ? 'bg-[var(--accent-fill)] font-semibold text-[var(--accent-ink)]'
                           : 'text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]'
                       }`}
                     >
-                      <span className="min-w-0 truncate">{item}</span>
-                      {isFree ? (
-                        <span
-                          className={`shrink-0 text-[11px] font-medium ${
-                            selected ? 'text-[var(--accent-ink)]' : 'text-[var(--status-ready)]'
-                          }`}
-                        >
-                          free
-                        </span>
-                      ) : null}
+                      <span className="min-w-0 truncate">{item.id}</span>
+                      <span className="flex shrink-0 items-center gap-2 text-[11px] font-medium">
+                        {item.limitNote ? (
+                          <span
+                            className={
+                              selected ? 'text-[var(--accent-ink)]' : 'text-[var(--status-warning)]'
+                            }
+                          >
+                            {item.limitNote}
+                          </span>
+                        ) : null}
+                        {ctxLabel ? (
+                          <span
+                            className={
+                              selected ? 'text-[var(--accent-ink)]' : 'text-[var(--ink-subtle)]'
+                            }
+                          >
+                            {item.limitNote ? `/ ${ctxLabel}` : ctxLabel}
+                          </span>
+                        ) : null}
+                        {isFree ? (
+                          <span
+                            className={
+                              selected ? 'text-[var(--accent-ink)]' : 'text-[var(--status-ready)]'
+                            }
+                          >
+                            {item.limitNote || ctxLabel ? '/ free' : 'free'}
+                          </span>
+                        ) : null}
+                      </span>
                     </button>
                   </li>
                 );
               })}
             </ul>
           )}
+
+          {preset.limitsUrl ? (
+            <div className="mt-2 border-t border-[var(--border-hairline)] pt-2 text-[11px] text-[var(--ink-subtle)]">
+              API /models omits rate limits. Check exact quota in{' '}
+              <a
+                href={preset.limitsUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[var(--ink-muted)] underline underline-offset-2 hover:text-[var(--ink-primary)]"
+              >
+                {preset.label} Limits
+              </a>
+              .
+            </div>
+          ) : null}
         </div>
       ) : null}
     </div>

@@ -8,9 +8,25 @@ export type ProviderPresetId =
 
 export type AdapterKind = 'gemini-native' | 'openai-compatible';
 
-export type KeyStatus = 'ready' | 'cooldown' | 'invalid' | 'error';
+export type KeyStatus = 'ready' | 'cooldown' | 'invalid' | 'no-vision' | 'error';
 
 export type ThinkingEffort = 'default' | 'none' | 'minimal' | 'low' | 'medium' | 'high';
+
+export interface RateLimitSnapshot {
+  limitRequests?: string;
+  remainingRequests?: string;
+  limitTokens?: string;
+  remainingTokens?: string;
+  note?: string;
+  updatedAt: number;
+}
+
+export interface ModelOption {
+  id: string;
+  contextLength?: number;
+  isFree?: boolean;
+  limitNote?: string;
+}
 
 export interface ApiKeyEntry {
   id: string;
@@ -25,6 +41,7 @@ export interface ApiKeyEntry {
   status: KeyStatus;
   cooldownUntil: number | null;
   lastError: string | null;
+  rateLimit?: RateLimitSnapshot | null;
   successCount: number;
   errorCount: number;
 }
@@ -45,6 +62,7 @@ export interface GenerationSettings {
   processingSpeed: ProcessingSpeed;
   previewMaxEdge: 512 | 768 | 1024 | 1280;
   useBom: boolean;
+  autoRetryFailed: boolean;
 }
 
 export type AssetStatus =

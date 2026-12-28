@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>StockMeta Companion</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="brand-row">
+        <h1>StockMeta</h1>
+        <span id="connStatus" class="conn-chip" data-state="idle">Checking tab</span>
+      </div>
+      <div class="header-actions">
+        <button type="button" id="refreshTabBtn" class="btn btn-ghost btn-sm" aria-label="Check active tab">
+          Check
+        </button>
+        <button type="button" id="popoutBtn" class="btn btn-ghost btn-sm" aria-label="Open in separate window">
+          Popout
+        </button>
+      </div>
+    </header>
+
+    <nav class="tab-bar" role="tablist" aria-label="Extension tools">
+      <button type="button" role="tab" id="tabFlowBtn" aria-selected="true" aria-controls="panelFlow" class="tab-btn">
+        Flow Queue
+      </button>
+      <button type="button" role="tab" id="tabAdobeBtn" aria-selected="false" aria-controls="panelAdobe" class="tab-btn">
+        Adobe Stock
+      </button>
+    </nav>
+
+    <main class="panel-main" id="panelFlow" role="tabpanel" aria-labelledby="tabFlowBtn">
+      <section class="section" aria-label="Prompt intake">
+        <label class="field-label" for="promptInput">Prompts (one per line or CSV)</label>
+        <textarea
+          id="promptInput"
+          rows="4"
+          spellcheck="false"
+          placeholder="One prompt per line, or CSV with a prompt column"
+        ></textarea>
+        <div class="row-actions">
+          <label class="btn btn-secondary file-label" for="csvFileInput">
+            Import CSV
+            <input id="csvFileInput" type="file" accept=".csv,.txt,text/csv,text/plain" class="sr-only" />
+          </label>
+          <button type="button" id="addQueueBtn" class="btn btn-primary">Add to Queue</button>
+        </div>
+      </section>
+
+      <section class="section" aria-label="Queue settings">
+        <div class="field-grid">
+          <div class="field">
+            <label class="field-label" for="delayInput">Delay (sec)</label>
+            <input id="delayInput" type="number" inputmode="numeric" min="1" max="300" step="1" value="5" />
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="limitInput">Run limit (0 = all)</label>
+            <input id="limitInput" type="number" inputmode="numeric" min="0" max="5000" step="1" value="0" />
+          </div>
+        </div>
+      </section>
+
+      <section class="section controls-section" aria-label="Queue controls">
+        <p id="statusLine" class="status-line" role="status">Idle. Add prompts and open a Flow project tab.</p>
+        <p id="telemetryLine" class="telemetry-line mono-tabular">0 done / 0 queued / 0 failed</p>
+        <div class="control-row">
+          <button type="button" id="startBtn" class="btn btn-primary">Start</button>
+          <button type="button" id="pauseBtn" class="btn btn-secondary" hidden>Pause</button>
+          <button type="button" id="resumeBtn" class="btn btn-primary" hidden>Resume</button>
+          <button type="button" id="stopBtn" class="btn btn-danger" hidden>Stop</button>
+          <button type="button" id="retryFailedBtn" class="btn btn-warning" hidden>Retry Failed</button>
+        </div>
+      </section>
+
+      <section class="section queue-section" aria-label="Prompt queue">
+        <div class="section-head">
+          <h2>Queue</h2>
+          <div class="head-actions">
+            <button type="button" id="clearDoneBtn" class="btn btn-ghost btn-sm">Clear Done</button>
+            <button type="button" id="clearAllBtn" class="btn btn-ghost btn-sm">Clear All</button>
+          </div>
+        </div>
+        <div id="queueList" class="queue-list"></div>
+      </section>
+
+      <details class="section selectors-panel" id="selectorsPanel">
+        <summary>DOM Selectors (if auto-detect fails)</summary>
+        <div class="selectors-body">
+          <p class="helper-text">
+            Auto-detect looks for Google Flow's bottom prompt bar and white submit arrow. Use Pick only if it misses.
+          </p>
+          <div class="picker-grid">
+            <button type="button" class="btn btn-secondary btn-sm" data-pick="prompt">Pick Prompt</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-pick="submit">Pick Submit</button>
+            <button type="button" class="btn btn-ghost btn-sm picker-span-2" id="resetSelectorsBtn">Reset Auto</button>
+          </div>
+          <dl class="selector-list">
+            <div>
+              <dt>Prompt</dt>
+              <dd id="selPrompt" class="mono-text">Auto</dd>
+            </div>
+            <div>
+              <dt>Submit</dt>
+              <dd id="selSubmit" class="mono-text">Auto</dd>
+            </div>
+          </dl>
+          <p id="selectorProbe" class="helper-text mono-tabular"></p>
+        </div>
+      </details>
+    </main>
+
+    <main class="panel-main" id="panelAdobe" role="tabpanel" aria-labelledby="tabAdobeBtn" hidden>
+      <section class="section" aria-label="Adobe Stock AI checkboxes">
+        <p class="helper-text">
+          Tip: Adobe has a built-in Select All box beside Upload CSV. Use this tab for one-click tagging or stepping through tiles one by one.
+        </p>
+        <div class="check-list">
+          <label class="check-item">
+            <input type="checkbox" id="adobeCheckAi" checked />
+            <span>Created using generative AI tools</span>
+          </label>
+          <label class="check-item">
+            <input type="checkbox" id="adobeCheckFictional" checked />
+            <span>People and Property are fictional</span>
+          </label>
+          <label class="check-item">
+            <input type="checkbox" id="adobeAutoSave" />
+            <span>Click "Save work" after tagging</span>
+          </label>
+        </div>
+        <p class="helper-text helper-tight">
+          Only check fictional when every target image shows fictional people or property.
+        </p>
+        <div class="field adobe-delay-field">
+          <label class="field-label" for="adobeDelayInput">Step delay per tile (ms)</label>
+          <input id="adobeDelayInput" type="number" inputmode="numeric" min="200" max="10000" step="100" value="500" />
+        </div>
+      </section>
+
+      <section class="section controls-section" aria-label="Adobe Stock controls">
+        <p id="adobeStatusLine" class="status-line" role="status">Open contributor.stock.adobe.com/en/uploads to tag files.</p>
+        <p id="adobeTelemetryLine" class="telemetry-line mono-tabular">0 tiles / 0 selected</p>
+        <div class="control-stack">
+          <button type="button" id="adobeSelectAllTagBtn" class="btn btn-primary">Select All + Tag Page</button>
+          <div class="control-row control-row-tight">
+            <button type="button" id="adobeTagSelectedBtn" class="btn btn-secondary">Tag Selected</button>
+            <button type="button" id="adobeStepAllBtn" class="btn btn-secondary">Step Through Tiles</button>
+          </div>
+          <div class="control-row control-row-tight">
+            <button type="button" id="adobeStopBtn" class="btn btn-danger" hidden>Stop</button>
+            <button type="button" id="adobeSaveBtn" class="btn btn-ghost">Save work</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" aria-label="Detected Adobe controls">
+        <dl class="selector-list adobe-probe-list">
+          <div>
+            <dt>Select All</dt>
+            <dd id="adobeProbeSelectAll" class="mono-text">Not checked</dd>
+          </div>
+          <div>
+            <dt>AI box</dt>
+            <dd id="adobeProbeAi" class="mono-text">Not checked</dd>
+          </div>
+          <div>
+            <dt>Fictional</dt>
+            <dd id="adobeProbeFictional" class="mono-text">Not checked</dd>
+          </div>
+          <div>
+            <dt>Save work</dt>
+            <dd id="adobeProbeSave" class="mono-text">Not checked</dd>
+          </div>
+        </dl>
+      </section>
+    </main>
+
+    <footer class="app-footer" id="appFooter">
+      Queue submits prompts only. Adobe Submit always stays manual.
+    </footer>
+
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>

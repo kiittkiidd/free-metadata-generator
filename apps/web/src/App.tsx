@@ -5,12 +5,14 @@ import { ApiKeyPool } from './lib/keyPool';
 import { buildMetadataPrompt, parseMetadataResponse } from './lib/metadataEngine';
 import { callVisionProvider, ProviderRequestError } from './lib/providers';
 import { buildCsvChunks, downloadTextFile } from './lib/csv';
+import { sortAssetsFailedFirst } from './lib/assetOrder';
 import { loadApiKeys, loadSettings, saveApiKeys, saveSettings } from './lib/storage';
 import { SpecsStrip } from './components/SpecsStrip';
 import { ApiKeysModal } from './components/ApiKeysModal';
 import { CsvPreviewModal } from './components/CsvPreviewModal';
 import { AssetRow } from './components/AssetRow';
 import {
+  BrandMark,
   DownloadIcon,
   FileIcon,
   KeyIcon,
@@ -188,6 +190,7 @@ export function App() {
 
       triedKeys.add(selected.id);
       try {
+        let latestRateLimit = null;
         const rawText = await callVisionProvider({
           key: selected,
           prompt,
@@ -195,9 +198,13 @@ export function App() {
           imageMime: item.previewMime,
           expectJson: true,
           signal,
+          onRateLimit: (rl) => {
+            latestRateLimit = rl;
+            poolRef.current.updateRateLimit(selected.id, rl);
+          },
         });
 
-        poolRef.current.markSuccess(selected.id);
+        poolRef.current.markSuccess(selected.id, latestRateLimit);
         setKeys(poolRef.current.snapshot());
 
         const parsed = parseMetadataResponse(rawText, currentSettings);
@@ -217,13 +224,22 @@ export function App() {
           return;
         }
 
-        const statusCode = err instanceof ProviderRequestError ? err.statusCode : undefined;
-        const retryAfterMs = err instanceof ProviderRequestError ? err.retryAfterMs : undefined;
+        const providerErr = err instanceof ProviderRequestError ? err : null;
+        const statusCode = providerErr?.statusCode;
+        const retryAfterMs = providerErr?.retryAfterMs;
+        const noVision = providerErr?.isModelIncompatible === true;
         const message = err instanceof Error ? err.message : 'Request failed.';
-        poolRef.current.markFailure(selected.id, { statusCode, retryAfterMs, message });
+        poolRef.current.markFailure(selected.id, {
+          statusCode,
+          retryAfterMs,
+          message,
+          noVision,
+          rateLimit: providerErr?.rateLimit,
+        });
         setKeys(poolRef.current.snapshot());
 
         const retryable =
+          noVision ||
           statusCode === 429 ||
           (statusCode !== undefined && statusCode >= 500) ||
           statusCode === 401 ||
@@ -242,11 +258,11 @@ export function App() {
     }
   }
 
-  async function runBatch(targets: AssetItem[], label: string) {
+  async function runBatch(targets: AssetItem[], label: string, allowAutoRetry = false) {
     if (targets.length === 0) return;
 
     if (poolRef.current.getEnabledCount() === 0) {
-      setStatusMessage('Add at least one API key before generating.');
+      setStatusMessage('Add at least one working vision API key before generating.');
       setApiModalOpen(true);
       return;
     }
@@ -273,6 +289,50 @@ export function App() {
     });
 
     await Promise.all(workers);
+
+    if (
+      !controller.signal.aborted &&
+      allowAutoRetry &&
+      settingsRef.current.autoRetryFailed
+    ) {
+      const failedTargets = assetsRef.current.filter((a) => a.status === 'error');
+      const hasUsableOrCooling =
+        poolRef.current.getUsableCount() > 0 ||
+        (poolRef.current.getNextWaitMs() !== null && (poolRef.current.getNextWaitMs() ?? 0) <= 60_000);
+
+      if (failedTargets.length > 0 && hasUsableOrCooling) {
+        const cooldownMs = poolRef.current.getNextWaitMs();
+        const waitMs = cooldownMs !== null && cooldownMs > 0 ? Math.min(cooldownMs, 60_000) : 3_000;
+        setStatusMessage(
+          `Auto-retrying ${failedTargets.length} failed item(s) in ${Math.ceil(waitMs / 1000)}s...`,
+        );
+        await waitWithAbort(waitMs, controller.signal);
+
+        if (!controller.signal.aborted) {
+          const retryTargets = assetsRef.current.filter((a) => a.status === 'error');
+          if (retryTargets.length > 0) {
+            let retried = 0;
+            let retryCursor = 0;
+            const retryWorkers = Math.min(settingsRef.current.processingSpeed, retryTargets.length);
+            setStatusMessage(`Auto-retrying failed: 0/${retryTargets.length}...`);
+            await Promise.all(
+              Array.from({ length: retryWorkers }, async () => {
+                while (!controller.signal.aborted) {
+                  const idx = retryCursor++;
+                  if (idx >= retryTargets.length) return;
+                  await processOneAsset(retryTargets[idx], controller.signal);
+                  retried += 1;
+                  if (!controller.signal.aborted) {
+                    setStatusMessage(`Auto-retrying failed: ${retried}/${retryTargets.length}...`);
+                  }
+                }
+              }),
+            );
+          }
+        }
+      }
+    }
+
     setIsRunning(false);
     abortRef.current = null;
 
@@ -282,7 +342,7 @@ export function App() {
       const failedNow = assetsRef.current.filter((a) => a.status === 'error').length;
       setStatusMessage(
         failedNow > 0
-          ? `${label} finished (${completed}/${targets.length}). ${failedNow} failed.`
+          ? `${label} finished (${completed}/${targets.length}). ${failedNow} failed (moved to top).`
           : `${label} finished (${completed}/${targets.length}).`,
       );
     }
@@ -294,7 +354,7 @@ export function App() {
       setStatusMessage('No queued files left.');
       return;
     }
-    void runBatch(targets, 'Generating');
+    void runBatch(targets, 'Generating', true);
   }
 
   function handleRetryFailed() {
@@ -331,9 +391,14 @@ export function App() {
     );
   }
 
-  const activeKeyCount = keys.filter((k) => k.enabled && k.status !== 'invalid').length;
+  const activeKeyCount = keys.filter(
+    (k) => k.enabled && k.status !== 'invalid' && k.status !== 'no-vision',
+  ).length;
+  const displayAssets = sortAssetsFailedFirst(assets);
+  const failedAssets = displayAssets.filter((a) => a.status === 'error');
+  const otherAssets = displayAssets.filter((a) => a.status !== 'error');
   const queuedCount = assets.filter((a) => a.status === 'queued').length;
-  const errorCount = assets.filter((a) => a.status === 'error').length;
+  const errorCount = failedAssets.length;
   const doneCount = assets.filter((a) => a.status === 'done').length;
   const readyExportCount = assets.filter(
     (a) => a.status === 'done' || a.title.trim() || a.keywords.length > 0,
@@ -345,9 +410,12 @@ export function App() {
       <header className="sticky top-0 z-20 border-b border-[var(--border-hairline)] bg-[var(--bg-base)]">
         <div className="mx-auto flex w-full max-w-[1200px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
           <div className="flex flex-wrap items-center gap-3">
-            <h1 className="text-base font-semibold tracking-tight text-[var(--ink-primary)] sm:text-lg">
-              StockMeta
-            </h1>
+            <div className="flex items-center gap-2">
+              <BrandMark className="h-[22px] w-[22px] shrink-0" />
+              <h1 className="text-base font-semibold tracking-tight text-[var(--ink-primary)] sm:text-lg">
+                StockMeta
+              </h1>
+            </div>
             <div
               className="inline-flex rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5"
               role="radiogroup"
@@ -468,7 +536,7 @@ export function App() {
           aria-label="Batch actions"
           className="flex flex-col gap-3 border-y border-[var(--border-hairline)] py-3.5 lg:flex-row lg:items-center lg:justify-between"
         >
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+          <div className="min-w-0 flex-1 flex flex-wrap items-center gap-x-4 gap-y-1">
             <p role="status" className="font-mono-tabular text-xs text-[var(--ink-muted)]">
               {statusMessage}
             </p>
@@ -482,12 +550,22 @@ export function App() {
             ) : null}
           </div>
 
-          <div className="flex flex-wrap gap-2">
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <label className="inline-flex min-h-[44px] items-center gap-2 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--ink-muted)] sm:min-h-[42px]">
+              <input
+                type="checkbox"
+                checked={settings.autoRetryFailed}
+                onChange={(e) => updateSettings({ autoRetryFailed: e.target.checked })}
+                className="h-4 w-4 accent-[#fafafa]"
+              />
+              Auto-retry failed
+            </label>
+
             <button
               type="button"
               disabled={assets.length === 0}
               onClick={handleClearBatch}
-              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[6px] border border-[var(--border-control)] bg-[var(--bg-elevated)] px-3.5 text-sm text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[6px] border border-[var(--border-control)] bg-[var(--bg-elevated)] px-3 text-sm text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
             >
               <TrashIcon />
               Clear
@@ -497,7 +575,7 @@ export function App() {
               <button
                 type="button"
                 onClick={handleStop}
-                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[6px] border border-[var(--status-error)] bg-[var(--bg-elevated)] px-4 text-sm font-semibold text-[var(--status-error)] hover:bg-[var(--bg-hover)]"
+                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[6px] border border-[var(--status-error)] bg-[var(--bg-elevated)] px-3.5 text-sm font-semibold text-[var(--status-error)] hover:bg-[var(--bg-hover)]"
               >
                 <StopIcon />
                 Stop
@@ -508,7 +586,7 @@ export function App() {
                   type="button"
                   disabled={queuedCount === 0}
                   onClick={handleGenerateQueued}
-                  className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-[6px] px-4 text-sm font-semibold ${
+                  className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-[6px] px-3.5 text-sm font-semibold ${
                     queuedCount > 0
                       ? 'bg-[var(--accent-fill)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]'
                       : 'border border-[var(--border-control)] bg-[var(--bg-elevated)] text-[var(--ink-subtle)]'
@@ -521,7 +599,7 @@ export function App() {
                   <button
                     type="button"
                     onClick={handleRetryFailed}
-                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[6px] border border-[var(--status-warning)] bg-[var(--bg-elevated)] px-3.5 text-sm font-semibold text-[var(--status-warning)] hover:bg-[var(--bg-hover)]"
+                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[6px] border border-[var(--status-warning)] bg-[var(--bg-elevated)] px-3 text-sm font-semibold text-[var(--status-warning)] hover:bg-[var(--bg-hover)]"
                   >
                     <RefreshIcon />
                     Retry Failed ({errorCount})
@@ -534,7 +612,7 @@ export function App() {
               type="button"
               disabled={readyExportCount === 0}
               onClick={() => setCsvModalOpen(true)}
-              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[6px] border border-[var(--border-control)] bg-[var(--bg-elevated)] px-3.5 text-sm text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[6px] border border-[var(--border-control)] bg-[var(--bg-elevated)] px-3 text-sm text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
             >
               <FileIcon />
               Preview CSV
@@ -544,7 +622,7 @@ export function App() {
               type="button"
               disabled={readyExportCount === 0}
               onClick={handleQuickDownloadCsv}
-              className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-[6px] px-4 text-sm font-semibold ${
+              className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-[6px] px-3.5 text-sm font-semibold ${
                 !isRunning && queuedCount === 0 && errorCount === 0 && readyExportCount > 0
                   ? 'bg-[var(--accent-fill)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]'
                   : 'border border-[var(--border-control)] bg-[var(--bg-elevated)] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]'
@@ -557,18 +635,55 @@ export function App() {
         </section>
 
         {assets.length > 0 ? (
-          <section aria-label="Batch queue" className="divide-y divide-[var(--border-hairline)]">
-            {assets.map((item) => (
-              <AssetRow
-                key={item.id}
-                item={item}
-                platform={settings.platform}
-                isRunning={isRunning}
-                onChange={updateAsset}
-                onRegenerate={handleRegenerateOne}
-                onRemove={handleRemoveAsset}
-              />
-            ))}
+          <section aria-label="Batch queue" className="flex flex-col gap-5">
+            {failedAssets.length > 0 ? (
+              <div className="rounded-[10px] border border-[var(--status-error)]/60 bg-[var(--bg-surface)] px-4 py-3">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
+                  <p className="font-mono-tabular text-xs font-semibold text-[var(--status-error)]">
+                    Failed ({failedAssets.length}) - pinned to top
+                  </p>
+                  {!isRunning ? (
+                    <button
+                      type="button"
+                      onClick={handleRetryFailed}
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-[6px] border border-[var(--status-warning)] bg-[var(--bg-elevated)] px-3.5 text-xs font-semibold text-[var(--status-warning)] hover:bg-[var(--bg-hover)] sm:min-h-[36px]"
+                    >
+                      <RefreshIcon className="h-3.5 w-3.5" />
+                      Retry Failed ({failedAssets.length})
+                    </button>
+                  ) : null}
+                </div>
+                <div className="divide-y divide-[var(--border-hairline)]">
+                  {failedAssets.map((item) => (
+                    <AssetRow
+                      key={item.id}
+                      item={item}
+                      platform={settings.platform}
+                      isRunning={isRunning}
+                      onChange={updateAsset}
+                      onRegenerate={handleRegenerateOne}
+                      onRemove={handleRemoveAsset}
+                    />
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            {otherAssets.length > 0 ? (
+              <div className="divide-y divide-[var(--border-hairline)]">
+                {otherAssets.map((item) => (
+                  <AssetRow
+                    key={item.id}
+                    item={item}
+                    platform={settings.platform}
+                    isRunning={isRunning}
+                    onChange={updateAsset}
+                    onRegenerate={handleRegenerateOne}
+                    onRemove={handleRemoveAsset}
+                  />
+                ))}
+              </div>
+            ) : null}
           </section>
         ) : null}
       </main>

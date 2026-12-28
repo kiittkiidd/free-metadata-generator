@@ -1,4 +1,11 @@
-import type { AdapterKind, ApiKeyEntry, ProviderPresetId, ThinkingEffort } from '../types';
+import type {
+  AdapterKind,
+  ApiKeyEntry,
+  ModelOption,
+  ProviderPresetId,
+  RateLimitSnapshot,
+  ThinkingEffort,
+} from '../types';
 import { parseRetryAfterMs } from './keyPool';
 
 export const THINKING_EFFORT_OPTIONS: readonly { value: ThinkingEffort; label: string }[] = [
@@ -19,6 +26,7 @@ export interface ProviderPreset {
   suggestedModels: string[];
   keyHint: string;
   keyPortalUrl?: string;
+  limitsUrl?: string;
   corsNote: string;
 }
 
@@ -39,7 +47,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     ],
     keyHint: 'AQ.... or AIza...',
     keyPortalUrl: 'https://aistudio.google.com/app/apikey',
-    corsNote: 'Works directly from browser.',
+    corsNote: 'Works directly from browser. Vision models only on Fetch.',
   },
   {
     id: 'openrouter',
@@ -56,7 +64,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     ],
     keyHint: 'sk-or-v1-...',
     keyPortalUrl: 'https://openrouter.ai/keys',
-    corsNote: 'openrouter/free auto-picks an available free vision model.',
+    corsNote: 'openrouter/free auto-picks a free vision model. Text-only models are filtered out.',
   },
   {
     id: 'openai',
@@ -74,14 +82,15 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     label: 'Groq',
     adapter: 'openai-compatible',
     defaultBaseUrl: 'https://api.groq.com/openai/v1',
-    defaultModel: 'meta-llama/llama-4-scout-17b-16e-instruct',
+    defaultModel: 'qwen/qwen3.8-27b',
     suggestedModels: [
-      'meta-llama/llama-4-scout-17b-16e-instruct',
-      'meta-llama/llama-4-maverick-17b-128e-instruct',
+      'qwen/qwen3.8-27b',
+      'meta-models/muse-spark-open',
     ],
     keyHint: 'gsk_...',
     keyPortalUrl: 'https://console.groq.com/keys',
-    corsNote: 'Use a vision-capable model.',
+    limitsUrl: 'https://console.groq.com/settings/limits',
+    corsNote: 'Free quota is shared per organization across all keys. Vision models only.',
   },
   {
     id: 'mistral',
@@ -89,10 +98,10 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     adapter: 'openai-compatible',
     defaultBaseUrl: 'https://api.mistral.ai/v1',
     defaultModel: 'pixtral-12b-2409',
-    suggestedModels: ['pixtral-12b-2409', 'mistral-small-latest'],
+    suggestedModels: ['pixtral-12b-2409'],
     keyHint: 'API key...',
     keyPortalUrl: 'https://console.mistral.ai/api-keys',
-    corsNote: 'Pixtral models accept images.',
+    corsNote: 'Fetch keeps only models with vision enabled.',
   },
   {
     id: 'custom',
@@ -113,13 +122,121 @@ export function getProviderPreset(id: ProviderPresetId): ProviderPreset {
 export class ProviderRequestError extends Error {
   statusCode?: number;
   retryAfterMs?: number;
+  isModelIncompatible?: boolean;
+  rateLimit?: RateLimitSnapshot | null;
 
-  constructor(message: string, statusCode?: number, retryAfterMs?: number) {
+  constructor(
+    message: string,
+    opts?: {
+      statusCode?: number;
+      retryAfterMs?: number;
+      isModelIncompatible?: boolean;
+      rateLimit?: RateLimitSnapshot | null;
+    },
+  ) {
     super(message);
     this.name = 'ProviderRequestError';
-    this.statusCode = statusCode;
-    this.retryAfterMs = retryAfterMs;
+    this.statusCode = opts?.statusCode;
+    this.retryAfterMs = opts?.retryAfterMs;
+    this.isModelIncompatible = opts?.isModelIncompatible;
+    this.rateLimit = opts?.rateLimit;
   }
+}
+
+export function isModelIncompatibleError(statusCode: number | undefined, message: string): boolean {
+  if (statusCode !== undefined && statusCode !== 400 && statusCode !== 422 && statusCode !== 404) {
+    return false;
+  }
+  return (
+    /messages\[\d+\]\.content must be a string/i.test(message) ||
+    /content must be a string/i.test(message) ||
+    /expected (?:a )?string.*content/i.test(message) ||
+    /does not support image/i.test(message) ||
+    /image[s]? (?:input )?(?:are |is )?not supported/i.test(message) ||
+    /not (?:a )?(?:vision|multimodal) model/i.test(message) ||
+    /no endpoints found.*image/i.test(message) ||
+    /unknown variant.*image_url/i.test(message) ||
+    /cannot process image/i.test(message)
+  );
+}
+
+export function extractRateLimitSnapshot(
+  headers: Headers | null,
+  errorText?: string,
+  now = Date.now(),
+): RateLimitSnapshot | null {
+  const limitRequests = headers?.get('x-ratelimit-limit-requests') ?? undefined;
+  const remainingRequests = headers?.get('x-ratelimit-remaining-requests') ?? undefined;
+  const limitTokens = headers?.get('x-ratelimit-limit-tokens') ?? undefined;
+  const remainingTokens = headers?.get('x-ratelimit-remaining-tokens') ?? undefined;
+
+  let note: string | undefined;
+  if (errorText) {
+    const groqLimitMatch = errorText.match(/\(([A-Z]+)\):\s*Limit\s+(\d+)(?:,\s*Used\s+(\d+))?/i);
+    if (groqLimitMatch) {
+      const metric = groqLimitMatch[1].toUpperCase();
+      const limit = groqLimitMatch[2];
+      const used = groqLimitMatch[3];
+      note = used ? `${metric} ${used}/${limit}` : `${metric} limit ${limit}`;
+    }
+  }
+
+  if (!limitRequests && !remainingRequests && !limitTokens && !remainingTokens && !note) {
+    return null;
+  }
+  return {
+    limitRequests,
+    remainingRequests,
+    limitTokens,
+    remainingTokens,
+    note,
+    updatedAt: now,
+  };
+}
+
+function compactNumber(raw: string | undefined): string {
+  if (!raw) return '';
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return raw;
+  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(num % 1_000_000 === 0 ? 0 : 1)}M`;
+  if (num >= 1_000) return `${(num / 1_000).toFixed(num % 1_000 === 0 ? 0 : 1)}k`;
+  return String(num);
+}
+
+export function formatContextLength(contextLength?: number): string {
+  if (!contextLength || !Number.isFinite(contextLength)) return '';
+  if (contextLength >= 1_000_000) {
+    const m = contextLength / 1_000_000;
+    return `${Number.isInteger(m) ? m : Math.round(m * 10) / 10}M ctx`;
+  }
+  if (contextLength >= 1_000) {
+    return `${Math.round(contextLength / 1_000)}k ctx`;
+  }
+  return `${contextLength} ctx`;
+}
+
+export function formatRateLimitSummary(rl?: RateLimitSnapshot | null): string {
+  if (!rl) return '';
+  const parts: string[] = [];
+  if (rl.limitRequests) {
+    parts.push(
+      rl.remainingRequests
+        ? `req ${compactNumber(rl.remainingRequests)}/${compactNumber(rl.limitRequests)}`
+        : `req ${compactNumber(rl.limitRequests)}`,
+    );
+  }
+  if (rl.limitTokens) {
+    parts.push(
+      rl.remainingTokens
+        ? `tok ${compactNumber(rl.remainingTokens)}/${compactNumber(rl.limitTokens)}`
+        : `tok ${compactNumber(rl.limitTokens)}`,
+    );
+  }
+  if (parts.length === 0 && rl.note) {
+    return rl.note;
+  }
+  if (rl.note) parts.push(rl.note);
+  return parts.join(' / ');
 }
 
 function normalizeBaseUrl(url: string): string {
@@ -146,6 +263,7 @@ export interface VisionCallParams {
   imageMime: string;
   expectJson: boolean;
   signal?: AbortSignal;
+  onRateLimit?: (snapshot: RateLimitSnapshot) => void;
 }
 
 export function buildGeminiThinkingConfig(
@@ -169,7 +287,7 @@ export function buildGeminiThinkingConfig(
 }
 
 export async function callVisionProvider(params: VisionCallParams): Promise<string> {
-  const { key, prompt, imageBase64, imageMime, expectJson, signal } = params;
+  const { key, prompt, imageBase64, imageMime, expectJson, signal, onRateLimit } = params;
   const baseUrl = normalizeBaseUrl(key.baseUrl);
   const model = key.model.trim();
 
@@ -208,12 +326,24 @@ export async function callVisionProvider(params: VisionCallParams): Promise<stri
       signal,
     });
 
+    const headerLimit = extractRateLimitSnapshot(res.headers);
+    if (headerLimit && onRateLimit) onRateLimit(headerLimit);
+
     if (!res.ok) {
       const errText = await res.text();
+      const rawMsg = extractApiErrorMessage(errText, res.status);
+      const isModelIncompatible = isModelIncompatibleError(res.status, rawMsg);
+      const rateLimit = extractRateLimitSnapshot(res.headers, rawMsg);
       throw new ProviderRequestError(
-        extractApiErrorMessage(errText, res.status),
-        res.status,
-        parseRetryAfterMs(res.headers.get('retry-after')),
+        isModelIncompatible
+          ? `Model "${model}" only accepts text, not images. Switch to a vision model.`
+          : rawMsg,
+        {
+          statusCode: res.status,
+          retryAfterMs: parseRetryAfterMs(res.headers.get('retry-after')),
+          isModelIncompatible,
+          rateLimit,
+        },
       );
     }
 
@@ -271,12 +401,24 @@ export async function callVisionProvider(params: VisionCallParams): Promise<stri
     signal,
   });
 
+  const headerLimit = extractRateLimitSnapshot(res.headers);
+  if (headerLimit && onRateLimit) onRateLimit(headerLimit);
+
   if (!res.ok) {
     const errText = await res.text();
+    const rawMsg = extractApiErrorMessage(errText, res.status);
+    const isModelIncompatible = isModelIncompatibleError(res.status, rawMsg);
+    const rateLimit = extractRateLimitSnapshot(res.headers, rawMsg);
     throw new ProviderRequestError(
-      extractApiErrorMessage(errText, res.status),
-      res.status,
-      parseRetryAfterMs(res.headers.get('retry-after')),
+      isModelIncompatible
+        ? `Model "${model}" only accepts text, not images. Switch to a vision model.`
+        : rawMsg,
+      {
+        statusCode: res.status,
+        retryAfterMs: parseRetryAfterMs(res.headers.get('retry-after')),
+        isModelIncompatible,
+        rateLimit,
+      },
     );
   }
 
@@ -303,7 +445,7 @@ export function isLikelyFreeModel(provider: ProviderPresetId, modelId: string): 
     return /flash-lite|gemma-4|gemma-3|flash-latest/.test(lower) && !/pro-preview|image|tts|audio/.test(lower);
   }
   if (provider === 'groq') {
-    return /llama-4-scout|llama-4-maverick/.test(lower);
+    return /qwen3\.8-27b|llama-4-scout|llama-4-maverick/.test(lower);
   }
   if (provider === 'mistral') {
     return /pixtral/.test(lower);
@@ -330,9 +472,10 @@ export function sortModelsFreeFirst(provider: ProviderPresetId, models: string[]
       return 6;
     }
     if (provider === 'groq') {
-      if (lower.includes('llama-4-scout')) return 0;
-      if (lower.includes('llama-4-maverick')) return 1;
-      return 2;
+      if (lower.includes('qwen3.8-27b')) return 0;
+      if (lower.includes('muse-spark')) return 1;
+      if (lower.includes('llama-4-scout')) return 2;
+      return 3;
     }
     if (provider === 'mistral') {
       if (lower.includes('pixtral-12b')) return 0;
@@ -350,22 +493,176 @@ export function sortModelsFreeFirst(provider: ProviderPresetId, models: string[]
   });
 }
 
+export function sortModelOptionsFreeFirst(
+  provider: ProviderPresetId,
+  options: ModelOption[],
+): ModelOption[] {
+  const byId = new Map<string, ModelOption>();
+  for (const item of options) {
+    const id = item.id.trim();
+    if (!id) continue;
+    const prev = byId.get(id);
+    if (!prev) {
+      byId.set(id, { ...item, id });
+    } else {
+      byId.set(id, {
+        id,
+        contextLength: prev.contextLength ?? item.contextLength,
+        isFree: prev.isFree ?? item.isFree,
+        limitNote: prev.limitNote ?? item.limitNote,
+      });
+    }
+  }
+  const orderedIds = sortModelsFreeFirst(provider, [...byId.keys()]);
+  return orderedIds.map((id) => byId.get(id)!);
+}
+
+interface RawModelRecord {
+  id?: string;
+  name?: string;
+  supportedGenerationMethods?: string[];
+  inputTokenLimit?: number;
+  context_length?: number;
+  context_window?: number;
+  max_context_length?: number;
+  architecture?: {
+    modality?: string;
+    input_modalities?: string[];
+  };
+  pricing?: {
+    prompt?: string | number;
+    completion?: string | number;
+  };
+  capabilities?: {
+    vision?: boolean;
+  };
+}
+
+function isKnownVisionModelId(provider: ProviderPresetId, id: string): boolean {
+  const lower = id.toLowerCase();
+  if (provider === 'groq') {
+    if (/(gpt-oss|llama-3\.3|llama-3\.1|whisper|playai|orpheus|guard|compound|deepseek|mixtral)/i.test(lower)) {
+      return false;
+    }
+    return /(qwen3\.8|qwen3\.6|qwen.*vl|muse-spark|llama-4-scout|llama-4-maverick|llama-3\.2.*vision|vision|llava|pixtral)/i.test(lower);
+  }
+  if (provider === 'gemini') {
+    return !/(tts|transcribe|robotics|computer-use|lyria|deep-research|antigravity|embedding|aqa|imagen|veo|audio|live|learnlm)/i.test(lower);
+  }
+  if (provider === 'openai') {
+    return !/(whisper|tts|dall-e|gpt-image|embedding|moderation|sora|audio|realtime|babbage|davinci|codex|transcribe|o1-mini|o3-mini|gpt-3\.5|instruct)/i.test(lower);
+  }
+  if (provider === 'mistral') {
+    return /(pixtral|ministral|mistral-small-3|mistral-medium-3)/i.test(lower);
+  }
+  return true;
+}
+
+export function filterAndMapVisionModels(
+  provider: ProviderPresetId,
+  rawList: RawModelRecord[],
+): { models: ModelOption[]; filteredOutCount: number } {
+  const mapped: ModelOption[] = [];
+  let filteredOutCount = 0;
+
+  for (const item of rawList) {
+    const id =
+      provider === 'gemini'
+        ? (item.name ?? item.id ?? '').replace(/^models\//, '').trim()
+        : (item.id ?? '').trim();
+    if (!id) continue;
+
+    if (provider === 'gemini' && item.supportedGenerationMethods) {
+      if (!item.supportedGenerationMethods.includes('generateContent')) {
+        filteredOutCount += 1;
+        continue;
+      }
+    }
+
+    let isVision = true;
+    if (provider === 'openrouter') {
+      if (id.toLowerCase() === 'openrouter/free') {
+        isVision = true;
+      } else if (Array.isArray(item.architecture?.input_modalities)) {
+        isVision = item.architecture.input_modalities.includes('image');
+      } else if (typeof item.architecture?.modality === 'string') {
+        isVision = /image(?:\+|->)/i.test(item.architecture.modality);
+      } else {
+        isVision = /(vl|vision|gemini|gpt-4o|gpt-4\.1|claude-3|claude-4|pixtral|llama-4)/i.test(id);
+      }
+    } else if (provider === 'mistral') {
+      if (typeof item.capabilities?.vision === 'boolean') {
+        isVision = item.capabilities.vision;
+      } else {
+        isVision = isKnownVisionModelId(provider, id);
+      }
+    } else if (provider !== 'custom') {
+      isVision = isKnownVisionModelId(provider, id);
+    }
+
+    if (!isVision) {
+      filteredOutCount += 1;
+      continue;
+    }
+
+    const contextLength =
+      typeof item.inputTokenLimit === 'number'
+        ? item.inputTokenLimit
+        : typeof item.context_length === 'number'
+          ? item.context_length
+          : typeof item.context_window === 'number'
+            ? item.context_window
+            : typeof item.max_context_length === 'number'
+              ? item.max_context_length
+              : undefined;
+
+    let isFree: boolean | undefined;
+    if (provider === 'openrouter' && item.pricing) {
+      const promptCost = Number(item.pricing.prompt);
+      const completionCost = Number(item.pricing.completion);
+      isFree =
+        id.toLowerCase() === 'openrouter/free' ||
+        id.toLowerCase().endsWith(':free') ||
+        (Number.isFinite(promptCost) && promptCost === 0 && Number.isFinite(completionCost) && completionCost === 0);
+    } else {
+      isFree = isLikelyFreeModel(provider, id) ? true : undefined;
+    }
+
+    const limitNote =
+      provider === 'groq' && /qwen3\.8-27b/i.test(id)
+        ? 'low free TPM'
+        : undefined;
+
+    mapped.push({ id, contextLength, isFree, limitNote });
+  }
+
+  return {
+    models: sortModelOptionsFreeFirst(provider, mapped),
+    filteredOutCount,
+  };
+}
+
 export async function fetchAvailableModels(params: {
   provider: ProviderPresetId;
   adapter: AdapterKind;
   baseUrl: string;
   apiKey: string;
-}): Promise<{ ok: boolean; models: string[]; message: string }> {
+}): Promise<{ ok: boolean; models: ModelOption[]; filteredOutCount: number; message: string }> {
   const baseUrl = normalizeBaseUrl(params.baseUrl);
   const apiKey = params.apiKey.trim();
   if (!baseUrl) {
-    return { ok: false, models: [], message: 'Enter a Base URL first.' };
+    return { ok: false, models: [], filteredOutCount: 0, message: 'Enter a Base URL first.' };
   }
 
   try {
     if (params.adapter === 'gemini-native') {
       if (!apiKey) {
-        return { ok: false, models: [], message: 'Enter an API key (or save one) to fetch models.' };
+        return {
+          ok: false,
+          models: [],
+          filteredOutCount: 0,
+          message: 'Enter an API key (or save one) to fetch models.',
+        };
       }
       const res = await fetch(
         `${baseUrl}/models?key=${encodeURIComponent(apiKey)}&pageSize=100`,
@@ -374,22 +671,22 @@ export async function fetchAvailableModels(params: {
         return {
           ok: false,
           models: [],
+          filteredOutCount: 0,
           message: extractApiErrorMessage(await res.text(), res.status),
         };
       }
-      const data = (await res.json()) as {
-        models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
-      };
-      const models = (data.models ?? [])
-        .filter((m) => (m.supportedGenerationMethods ?? []).includes('generateContent'))
-        .map((m) => (m.name ?? '').replace(/^models\//, ''))
-        .filter(Boolean)
-        .filter((id) => !/(tts|transcribe|robotics|computer-use|lyria|deep-research|antigravity)/i.test(id));
-      const sorted = sortModelsFreeFirst(params.provider, models);
+      const data = (await res.json()) as { models?: RawModelRecord[] };
+      const { models, filteredOutCount } = filterAndMapVisionModels(
+        params.provider,
+        data.models ?? [],
+      );
+      const filterSuffix =
+        filteredOutCount > 0 ? ` Filtered out ${filteredOutCount} non-vision/unsupported.` : '';
       return {
         ok: true,
-        models: sorted,
-        message: `Loaded ${sorted.length} models.`,
+        models,
+        filteredOutCount,
+        message: `Loaded ${models.length} vision model(s).${filterSuffix}`,
       };
     }
 
@@ -401,24 +698,46 @@ export async function fetchAvailableModels(params: {
       return {
         ok: false,
         models: [],
+        filteredOutCount: 0,
         message: extractApiErrorMessage(await res.text(), res.status),
       };
     }
-    const data = (await res.json()) as { data?: Array<{ id?: string }> };
-    const models = (data.data ?? []).map((m) => m.id ?? '').filter(Boolean);
-    const sorted = sortModelsFreeFirst(params.provider, models);
+    const data = (await res.json()) as { data?: RawModelRecord[] };
+    const { models, filteredOutCount } = filterAndMapVisionModels(
+      params.provider,
+      data.data ?? [],
+    );
+    const filterSuffix =
+      filteredOutCount > 0 ? ` Filtered out ${filteredOutCount} text-only model(s).` : '';
+    const quotaNote =
+      params.provider === 'groq'
+        ? ' API /models omits rate limits; check Groq Console Limits.'
+        : '';
     return {
       ok: true,
-      models: sorted,
-      message: `Loaded ${sorted.length} models.`,
+      models,
+      filteredOutCount,
+      message: `Loaded ${models.length} vision model(s).${filterSuffix}${quotaNote}`,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Network or CORS error.';
-    return { ok: false, models: [], message: `${msg} (check CORS or Base URL)` };
+    return {
+      ok: false,
+      models: [],
+      filteredOutCount: 0,
+      message: `${msg} (check CORS or Base URL)`,
+    };
   }
 }
 
-export async function testApiKey(key: ApiKeyEntry): Promise<{ ok: boolean; message: string; statusCode?: number }> {
+export async function testApiKey(
+  key: ApiKeyEntry,
+): Promise<{
+  ok: boolean;
+  message: string;
+  statusCode?: number;
+  rateLimit?: RateLimitSnapshot | null;
+}> {
   const baseUrl = normalizeBaseUrl(key.baseUrl);
   const model = key.model.trim();
   if (!baseUrl || !model) {
@@ -437,13 +756,19 @@ export async function testApiKey(key: ApiKeyEntry): Promise<{ ok: boolean; messa
         }),
       });
       if (!res.ok) {
+        const msg = extractApiErrorMessage(await res.text(), res.status);
         return {
           ok: false,
           statusCode: res.status,
-          message: extractApiErrorMessage(await res.text(), res.status),
+          rateLimit: extractRateLimitSnapshot(res.headers, msg),
+          message: msg,
         };
       }
-      return { ok: true, message: 'Connected.' };
+      return {
+        ok: true,
+        rateLimit: extractRateLimitSnapshot(res.headers),
+        message: 'Connected.',
+      };
     }
 
     const endpoint = baseUrl.endsWith('/chat/completions')
@@ -463,13 +788,19 @@ export async function testApiKey(key: ApiKeyEntry): Promise<{ ok: boolean; messa
       }),
     });
     if (!res.ok) {
+      const msg = extractApiErrorMessage(await res.text(), res.status);
       return {
         ok: false,
         statusCode: res.status,
-        message: extractApiErrorMessage(await res.text(), res.status),
+        rateLimit: extractRateLimitSnapshot(res.headers, msg),
+        message: msg,
       };
     }
-    return { ok: true, message: 'Connected.' };
+    return {
+      ok: true,
+      rateLimit: extractRateLimitSnapshot(res.headers),
+      message: 'Connected.',
+    };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Network or CORS error.';
     return { ok: false, message: `${msg} (check CORS or Base URL)` };

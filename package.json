@@ -11,6 +11,7 @@
     "build": "npm --workspace apps/web run build",
     "preview": "npm --workspace apps/web run preview",
     "test": "npm --workspace apps/web run test",
+    "test:ext": "node --test apps/flow-extension/tests/core.test.js",
     "pw:install": "PLAYWRIGHT_BROWSERS_PATH=$PWD/.playwright playwright install chromium"
   },
   "devDependencies": {

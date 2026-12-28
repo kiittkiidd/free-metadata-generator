@@ -2,6 +2,17 @@ interface IconProps {
   className?: string;
 }
 
+export function BrandMark({ className = 'h-5 w-5 shrink-0' }: IconProps) {
+  return (
+    <svg className={className} viewBox="0 0 32 32" aria-hidden="true">
+      <rect x="1" y="1" width="30" height="30" rx="6" fill="#121212" stroke="#525252" strokeWidth="1.5" />
+      <rect x="6" y="8" width="20" height="4" rx="0.5" fill="#FAFAFA" />
+      <rect x="6" y="14" width="20" height="4" rx="0.5" fill="#FAFAFA" />
+      <rect x="6" y="20" width="12" height="4" rx="0.5" fill="#FAFAFA" />
+    </svg>
+  );
+}
+
 export function KeyIcon({ className = 'h-4 w-4' }: IconProps) {
   return (
     <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="square" aria-hidden="true">

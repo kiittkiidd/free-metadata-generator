@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import type { ApiKeyEntry, ProviderPresetId, ThinkingEffort } from '../types';
+import type { ApiKeyEntry, ModelOption, ProviderPresetId, ThinkingEffort } from '../types';
 import {
   fetchAvailableModels,
+  formatRateLimitSummary,
   getProviderPreset,
+  isLikelyFreeModel,
   PROVIDER_PRESETS,
-  sortModelsFreeFirst,
+  sortModelOptionsFreeFirst,
   testApiKey,
   THINKING_EFFORT_OPTIONS,
 } from '../lib/providers';
@@ -34,7 +36,7 @@ export function ApiKeysModal({ open, keys, onClose, onSaveKeys }: ApiKeysModalPr
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testMessages, setTestMessages] = useState<Record<string, { ok: boolean; text: string }>>({});
 
-  const [fetchedModels, setFetchedModels] = useState<Partial<Record<ProviderPresetId, string[]>>>(
+  const [fetchedModels, setFetchedModels] = useState<Partial<Record<ProviderPresetId, ModelOption[]>>>(
     () => loadFetchedModels(),
   );
   const [fetchingKey, setFetchingKey] = useState<string | null>(null);
@@ -54,12 +56,17 @@ export function ApiKeysModal({ open, keys, onClose, onSaveKeys }: ApiKeysModalPr
     }
   }, [open, keys.length]);
 
-  function getModelsForProvider(provider: ProviderPresetId): string[] {
+  function getModelsForProvider(provider: ProviderPresetId): ModelOption[] {
     const preset = getProviderPreset(provider);
-    return sortModelsFreeFirst(provider, [
-      ...(fetchedModels[provider] ?? []),
-      ...preset.suggestedModels,
-    ]);
+    const suggestedOptions: ModelOption[] = preset.suggestedModels.map((id) => ({
+      id,
+      isFree: isLikelyFreeModel(provider, id) ? true : undefined,
+      limitNote: provider === 'groq' && /qwen3\.8-27b/i.test(id) ? 'low free TPM' : undefined,
+    }));
+    const cached = fetchedModels[provider];
+    // Prefer live fetched list when available so text-only or retired presets are not mixed back in.
+    const source = cached && cached.length > 0 ? cached : suggestedOptions;
+    return sortModelOptionsFreeFirst(provider, source);
   }
 
   function handleSelectProvider(id: ProviderPresetId) {
@@ -89,7 +96,11 @@ export function ApiKeysModal({ open, keys, onClose, onSaveKeys }: ApiKeysModalPr
 
     if (res.ok && res.models.length > 0) {
       setFetchedModels((prev) => ({ ...prev, [opts.provider]: res.models }));
-      setFeedback(`${preset.label}: ${res.message} Free models sorted first.`);
+      setFeedback(`${preset.label}: ${res.message}`);
+    } else if (res.ok) {
+      setFeedback(
+        `${preset.label}: No vision models matched. ${res.filteredOutCount > 0 ? `Filtered out ${res.filteredOutCount} text-only model(s).` : ''}`.trim(),
+      );
     } else {
       setFeedback(`${preset.label}: ${res.message || 'No models returned.'}`);
     }
@@ -172,11 +183,14 @@ export function ApiKeysModal({ open, keys, onClose, onSaveKeys }: ApiKeysModalPr
     onSaveKeys(
       keys.map((k) => {
         if (k.id !== entry.id) return k;
-        if (res.ok) return { ...k, status: 'ready', cooldownUntil: null, lastError: null };
-        if (res.statusCode === 401 || res.statusCode === 403) {
-          return { ...k, status: 'invalid', lastError: res.message };
+        const nextLimit = res.rateLimit ?? k.rateLimit ?? null;
+        if (res.ok) {
+          return { ...k, status: 'ready', cooldownUntil: null, lastError: null, rateLimit: nextLimit };
         }
-        return { ...k, status: 'error', lastError: res.message };
+        if (res.statusCode === 401 || res.statusCode === 403) {
+          return { ...k, status: 'invalid', lastError: res.message, rateLimit: nextLimit };
+        }
+        return { ...k, status: 'error', lastError: res.message, rateLimit: nextLimit };
       }),
     );
   }
@@ -256,7 +270,9 @@ export function ApiKeysModal({ open, keys, onClose, onSaveKeys }: ApiKeysModalPr
   }
 
   const preset = getProviderPreset(selectedProvider);
-  const activeCount = keys.filter((k) => k.enabled && k.status !== 'invalid').length;
+  const activeCount = keys.filter(
+    (k) => k.enabled && k.status !== 'invalid' && k.status !== 'no-vision',
+  ).length;
 
   return (
     <dialog
@@ -408,6 +424,19 @@ export function ApiKeysModal({ open, keys, onClose, onSaveKeys }: ApiKeysModalPr
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-xs text-[var(--ink-subtle)]">
                   {preset.corsNote} Keep Thinking Effort on Default for non-reasoning models.
+                  {preset.limitsUrl ? (
+                    <>
+                      {' '}
+                      <a
+                        href={preset.limitsUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-[var(--ink-muted)] underline underline-offset-2 hover:text-[var(--ink-primary)]"
+                      >
+                        Check {preset.label} Limits
+                      </a>
+                    </>
+                  ) : null}
                 </p>
                 <div className="flex flex-wrap gap-2">
                   {preset.keyPortalUrl ? (
@@ -513,8 +542,11 @@ export function ApiKeysModal({ open, keys, onClose, onSaveKeys }: ApiKeysModalPr
                       ? `Cooldown (${cooldownSec}s)`
                       : entry.status === 'invalid'
                         ? 'Invalid'
-                        : 'Error';
+                        : entry.status === 'no-vision'
+                          ? 'Text-only (skipped)'
+                          : 'Error';
                 const testResult = testMessages[entry.id];
+                const rateLimitSummary = formatRateLimitSummary(entry.rateLimit);
 
                 return (
                   <li
@@ -535,6 +567,11 @@ export function ApiKeysModal({ open, keys, onClose, onSaveKeys }: ApiKeysModalPr
                         <span className="font-mono-tabular text-xs text-[var(--ink-subtle)]">
                           ok {entry.successCount} / err {entry.errorCount}
                         </span>
+                        {rateLimitSummary ? (
+                          <span className="font-mono-tabular text-xs text-[var(--status-warning)]">
+                            {rateLimitSummary}
+                          </span>
+                        ) : null}
                       </div>
 
                       <div className="flex shrink-0 items-center gap-2">

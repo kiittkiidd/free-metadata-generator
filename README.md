@@ -34,6 +34,19 @@ Production static assets are emitted to `apps/web/dist` with `base: './'`, ready
 2. Open **Settings -> Pages -> Build and deployment -> Source** and select **GitHub Actions**.
 3. The included workflow (`.github/workflows/deploy.yml`) runs tests, builds `apps/web/dist`, and publishes automatically on every push to `main`.
 
+## Companion Extension (Download ZIP)
+
+`apps/flow-extension/` is **StockMeta Companion**, a Manifest V3 side-panel extension for Chrome, Helium, and Chromium browsers with two tabs:
+
+- **Flow Queue** (`flow.google.com`): paste or import a CSV of prompts, run them sequentially with a configurable delay and run limit, and pause automatically on errors or verification prompts.
+- **Adobe Stock** (`contributor.stock.adobe.com/en/uploads`): helper to check **Created using generative AI tools** and **People and Property are fictional** on selected tiles, via `Select All + Tag Page`, or stepping through tiles. Submitting files always stays manual.
+
+Install without cloning the repo:
+
+1. Download `stockmeta-companion-v0.2.0.zip` from the [Latest Release](https://github.com/kiittkiidd/free-metadata-generator/releases/latest) page and unzip it.
+2. Open `chrome://extensions` (or `helium://extensions`) and enable **Developer mode**.
+3. Click **Load unpacked** and select the extracted `stockmeta-companion` folder (containing `manifest.json`).
+
 ## Privacy
 
 This project runs entirely in the browser. API keys are never transmitted to any developer server. Each user enters and stores their own API keys in their own browser.
