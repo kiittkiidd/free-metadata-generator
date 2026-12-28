@@ -134,7 +134,7 @@ export function formatCsvFilenameBase(platform: CsvPlatform, now = new Date()): 
   const yy = String(now.getFullYear()).slice(-2);
   const hh = String(now.getHours()).padStart(2, '0');
   const min = String(now.getMinutes()).padStart(2, '0');
-  const tag = platform === 'adobe' ? 'adop' : 'gen';
+  const tag = platform === 'adobe' ? 'adobe' : 'gen';
   return `${dd}-${mm}-${yy}-${hh}.${min}-${tag}`;
 }
 

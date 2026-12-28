@@ -121,10 +121,10 @@ describe('Adobe Stock CSV export', () => {
 
   it('formats CSV filenames with local date and time', () => {
     const fixed = new Date(2026, 11, 28, 12, 50, 0);
-    expect(formatCsvFilenameBase('adobe', fixed)).toBe('28-12-26-12.50-adop');
+    expect(formatCsvFilenameBase('adobe', fixed)).toBe('28-12-26-12.50-adobe');
     expect(formatCsvFilenameBase('general', fixed)).toBe('28-12-26-12.50-gen');
     expect(buildCsvChunks([makeAsset()], 'adobe', false, fixed)[0].name).toBe(
-      '28-12-26-12.50-adop.csv',
+      '28-12-26-12.50-adobe.csv',
     );
   });
 });
