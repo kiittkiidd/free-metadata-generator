@@ -6,7 +6,7 @@ import { buildMetadataPrompt, parseMetadataResponse } from './lib/metadataEngine
 import { callVisionProvider, ProviderRequestError } from './lib/providers';
 import { buildCsvChunks, downloadTextFile } from './lib/csv';
 import { loadApiKeys, loadSettings, saveApiKeys, saveSettings } from './lib/storage';
-import { Sidebar } from './components/Sidebar';
+import { SpecsStrip } from './components/SpecsStrip';
 import { ApiKeysModal } from './components/ApiKeysModal';
 import { CsvPreviewModal } from './components/CsvPreviewModal';
 import { AssetRow } from './components/AssetRow';
@@ -15,6 +15,7 @@ import {
   FileIcon,
   KeyIcon,
   PlayIcon,
+  RefreshIcon,
   SlidersIcon,
   StopIcon,
   TrashIcon,
@@ -29,13 +30,14 @@ export function App() {
   const [assets, setAssets] = useState<AssetItem[]>([]);
   const [apiModalOpen, setApiModalOpen] = useState(false);
   const [csvModalOpen, setCsvModalOpen] = useState(false);
-  const [mobileSettingsOpen, setMobileSettingsOpen] = useState(false);
+  const [specsOpen, setSpecsOpen] = useState(() =>
+    typeof window === 'undefined' ? true : window.innerWidth >= 768,
+  );
   const [isDragging, setIsDragging] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
-  const [statusMessage, setStatusMessage] = useState('Ready. Drop images to start.');
+  const [statusMessage, setStatusMessage] = useState('Ready. Drop images to begin.');
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const mobileSettingsBtnRef = useRef<HTMLButtonElement>(null);
   const poolRef = useRef<ApiKeyPool>(new ApiKeyPool(keys));
   const abortRef = useRef<AbortController | null>(null);
   const assetsRef = useRef<AssetItem[]>(assets);
@@ -54,18 +56,6 @@ export function App() {
     poolRef.current.updateEntries(keys);
     saveApiKeys(keys);
   }, [keys]);
-
-  useEffect(() => {
-    if (!mobileSettingsOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setMobileSettingsOpen(false);
-        mobileSettingsBtnRef.current?.focus();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mobileSettingsOpen]);
 
   function updateSettings(patch: Partial<GenerationSettings>) {
     setSettings((prev) => ({ ...prev, ...patch }));
@@ -146,7 +136,7 @@ export function App() {
       if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
     }
     setAssets([]);
-    setStatusMessage('Cleared batch. Drop images to start.');
+    setStatusMessage('Cleared batch. Drop images to begin.');
   }
 
   function handleRemoveAsset(id: string) {
@@ -191,7 +181,7 @@ export function App() {
       if (!selected) {
         updateAsset(item.id, {
           status: 'error',
-          error: 'No healthy API keys available. Check API Keys settings.',
+          error: 'No healthy API keys available. Open API Keys to switch model or test keys.',
         });
         return;
       }
@@ -233,7 +223,11 @@ export function App() {
         poolRef.current.markFailure(selected.id, { statusCode, retryAfterMs, message });
         setKeys(poolRef.current.snapshot());
 
-        const retryable = statusCode === 429 || (statusCode !== undefined && statusCode >= 500) || statusCode === 401 || statusCode === 403;
+        const retryable =
+          statusCode === 429 ||
+          (statusCode !== undefined && statusCode >= 500) ||
+          statusCode === 401 ||
+          statusCode === 403;
         if (!retryable || attempt === MAX_KEY_FAILOVERS - 1) {
           updateAsset(item.id, {
             status: 'error',
@@ -248,11 +242,8 @@ export function App() {
     }
   }
 
-  async function runBatch(targets: AssetItem[]) {
-    if (targets.length === 0) {
-      setStatusMessage('No queued or failed files to generate.');
-      return;
-    }
+  async function runBatch(targets: AssetItem[], label: string) {
+    if (targets.length === 0) return;
 
     if (poolRef.current.getEnabledCount() === 0) {
       setStatusMessage('Add at least one API key before generating.');
@@ -267,7 +258,7 @@ export function App() {
     let completed = 0;
     let cursor = 0;
     const workerCount = Math.min(settingsRef.current.processingSpeed, targets.length);
-    setStatusMessage(`Processing ${targets.length} file(s) with ${workerCount} worker(s)...`);
+    setStatusMessage(`${label}: 0/${targets.length} (${workerCount} worker)...`);
 
     const workers = Array.from({ length: workerCount }, async () => {
       while (!controller.signal.aborted) {
@@ -276,7 +267,7 @@ export function App() {
         await processOneAsset(targets[index], controller.signal);
         completed += 1;
         if (!controller.signal.aborted) {
-          setStatusMessage(`Processed ${completed}/${targets.length} file(s)...`);
+          setStatusMessage(`${label}: ${completed}/${targets.length}...`);
         }
       }
     });
@@ -286,23 +277,36 @@ export function App() {
     abortRef.current = null;
 
     if (controller.signal.aborted) {
-      setStatusMessage(`Stopped after ${completed}/${targets.length} file(s).`);
+      setStatusMessage(`Stopped after ${completed}/${targets.length}.`);
     } else {
-      setStatusMessage(`Finished batch (${completed}/${targets.length}).`);
+      const failedNow = assetsRef.current.filter((a) => a.status === 'error').length;
+      setStatusMessage(
+        failedNow > 0
+          ? `${label} finished (${completed}/${targets.length}). ${failedNow} failed.`
+          : `${label} finished (${completed}/${targets.length}).`,
+      );
     }
   }
 
-  function handleGenerateAll() {
-    const targets = assetsRef.current.filter(
-      (item) => item.status === 'queued' || item.status === 'error',
-    );
-    void runBatch(targets);
+  function handleGenerateQueued() {
+    const targets = assetsRef.current.filter((item) => item.status === 'queued');
+    if (targets.length === 0) {
+      setStatusMessage('No queued files left.');
+      return;
+    }
+    void runBatch(targets, 'Generating');
+  }
+
+  function handleRetryFailed() {
+    const targets = assetsRef.current.filter((item) => item.status === 'error');
+    if (targets.length === 0) return;
+    void runBatch(targets, 'Retrying failed');
   }
 
   function handleRegenerateOne(id: string) {
     const item = assetsRef.current.find((a) => a.id === id);
     if (!item || item.status === 'unsupported' || item.status === 'compressing') return;
-    void runBatch([item]);
+    void runBatch([item], 'Retrying');
   }
 
   function handleStop() {
@@ -328,252 +332,252 @@ export function App() {
   }
 
   const activeKeyCount = keys.filter((k) => k.enabled && k.status !== 'invalid').length;
+  const queuedCount = assets.filter((a) => a.status === 'queued').length;
+  const errorCount = assets.filter((a) => a.status === 'error').length;
+  const doneCount = assets.filter((a) => a.status === 'done').length;
   const readyExportCount = assets.filter(
     (a) => a.status === 'done' || a.title.trim() || a.keywords.length > 0,
   ).length;
-  const pendingCount = assets.filter((a) => a.status === 'queued' || a.status === 'error').length;
+  const specsSummary = `${Math.min(settings.minTitleLength, settings.maxTitleLength)}-${Math.max(settings.minTitleLength, settings.maxTitleLength)}ch / ${settings.keywordsCount}kw / ${settings.processingSpeed}x`;
 
   return (
-    <div className="flex min-h-dvh bg-[var(--bg-base)] text-[var(--ink-primary)]">
-      <Sidebar
-        settings={settings}
-        activeKeyCount={activeKeyCount}
-        totalKeyCount={keys.length}
-        mobileOpen={mobileSettingsOpen}
-        onCloseMobile={() => {
-          setMobileSettingsOpen(false);
-          mobileSettingsBtnRef.current?.focus();
-        }}
-        onOpenApiKeys={() => {
-          setMobileSettingsOpen(false);
-          setApiModalOpen(true);
-        }}
-        onUpdateSettings={updateSettings}
-      />
-
-      <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] px-4 py-3 sm:px-6 lg:px-8">
-          <div className="flex items-center gap-3">
-            <button
-              ref={mobileSettingsBtnRef}
-              type="button"
-              onClick={() => setMobileSettingsOpen(true)}
-              aria-expanded={mobileSettingsOpen}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-[6px] border border-[var(--border-control)] bg-[var(--bg-surface)] px-3 text-sm text-[var(--ink-primary)] lg:hidden"
+    <div className="flex min-h-dvh flex-col bg-[var(--bg-base)] text-[var(--ink-primary)]">
+      <header className="sticky top-0 z-20 border-b border-[var(--border-hairline)] bg-[var(--bg-base)]">
+        <div className="mx-auto flex w-full max-w-[1200px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
+          <div className="flex flex-wrap items-center gap-3">
+            <h1 className="text-base font-semibold tracking-tight text-[var(--ink-primary)] sm:text-lg">
+              StockMeta
+            </h1>
+            <div
+              className="inline-flex rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5"
+              role="radiogroup"
+              aria-label="CSV export format"
             >
-              <SlidersIcon />
-              <span>Settings</span>
-            </button>
-            <div className="min-w-0">
-              <h1 className="text-lg font-semibold tracking-tight text-[var(--ink-primary)] sm:text-xl">
-                Stock Metadata Generator
-              </h1>
-              <p className="text-xs text-[var(--ink-subtle)]">
-                Local preview compression, multi-key round-robin, and Adobe Stock CSV export.
-              </p>
+              {(
+                [
+                  { id: 'adobe', label: 'Adobe Stock' },
+                  { id: 'general', label: 'General' },
+                ] as const satisfies readonly { id: CsvPlatform; label: string }[]
+              ).map((item) => {
+                const active = settings.platform === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => updateSettings({ platform: item.id })}
+                    className={`min-h-[34px] rounded-[4px] px-3 text-xs font-medium ${
+                      active
+                        ? 'bg-[var(--accent-fill)] font-semibold text-[var(--accent-ink)]'
+                        : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setApiModalOpen(true)}
-            className="inline-flex min-h-[44px] shrink-0 items-center gap-2 rounded-[6px] border border-[var(--border-control)] bg-[var(--bg-surface)] px-3.5 text-sm text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
-          >
-            <KeyIcon />
-            <span className="font-mono-tabular">
-              {activeKeyCount === 0 ? 'No keys' : `${activeKeyCount} active`}
-            </span>
-          </button>
-        </header>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              aria-expanded={specsOpen}
+              onClick={() => setSpecsOpen((prev) => !prev)}
+              className="inline-flex min-h-[40px] items-center gap-2 rounded-[6px] border border-[var(--border-control)] bg-[var(--bg-surface)] px-3 text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+            >
+              <SlidersIcon className="h-3.5 w-3.5" />
+              <span className="font-mono-tabular hidden sm:inline">{specsSummary}</span>
+              <span className="sm:hidden">Specs</span>
+            </button>
 
-        <main className="mx-auto flex w-full max-w-[1040px] flex-1 flex-col gap-5 px-4 py-6 sm:px-6 lg:px-8">
-          {keys.length === 0 ? (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-3">
-              <p className="text-sm text-[var(--ink-muted)]">
-                Add one or more Gemini, OpenRouter, OpenAI, Groq, Mistral, or custom OpenAI-compatible API keys to start generating.
-              </p>
-              <button
-                type="button"
-                onClick={() => setApiModalOpen(true)}
-                className="min-h-[40px] shrink-0 rounded-[6px] border border-[var(--border-control)] bg-[var(--bg-elevated)] px-3.5 text-sm font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
-              >
-                Open API Keys
-              </button>
-            </div>
-          ) : null}
-
-          <section aria-label="Upload workspace" className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 sm:p-5">
-            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-              <p className="text-sm font-medium text-[var(--ink-primary)]">Export Format</p>
-              <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="CSV export format">
-                {(
-                  [
-                    { id: 'adobe', label: 'Adobe Stock' },
-                    { id: 'general', label: 'General (+Description)' },
-                  ] as const satisfies readonly { id: CsvPlatform; label: string }[]
-                ).map((item) => {
-                  const active = settings.platform === item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={active}
-                      onClick={() => updateSettings({ platform: item.id })}
-                      className={`min-h-[40px] rounded-[6px] border px-3.5 text-sm ${
-                        active
-                          ? 'border-[var(--accent-fill)] bg-[var(--accent-fill)] font-semibold text-[var(--accent-ink)]'
-                          : 'border-[var(--border-control)] bg-[var(--bg-elevated)] text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]'
-                      }`}
-                    >
-                      {item.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div
-              onDragOver={(e) => {
-                e.preventDefault();
-                setIsDragging(true);
-              }}
-              onDragLeave={() => setIsDragging(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setIsDragging(false);
-                void ingestFiles(e.dataTransfer.files);
-              }}
-              className={`flex flex-col items-center justify-center rounded-[8px] border border-dashed px-4 py-10 text-center ${
-                isDragging
-                  ? 'border-[var(--accent-fill)] bg-[var(--bg-hover)]'
-                  : 'border-[var(--border-control)] bg-[var(--bg-base)]'
+            <button
+              type="button"
+              onClick={() => setApiModalOpen(true)}
+              className={`inline-flex min-h-[40px] items-center gap-2 rounded-[6px] px-3.5 text-xs font-semibold ${
+                activeKeyCount === 0
+                  ? 'bg-[var(--accent-fill)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]'
+                  : 'border border-[var(--border-control)] bg-[var(--bg-surface)] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]'
               }`}
             >
-              <UploadIcon className="h-7 w-7 text-[var(--ink-muted)]" />
-              <p className="mt-3 text-base font-medium text-[var(--ink-primary)]">
-                Drop images or videos here
+              <KeyIcon className="h-3.5 w-3.5" />
+              <span className="font-mono-tabular">
+                {keys.length === 0 ? 'Add API Keys' : `API Keys (${activeKeyCount}/${keys.length})`}
+              </span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <SpecsStrip open={specsOpen} settings={settings} onUpdateSettings={updateSettings} />
+
+      <main className="mx-auto flex w-full max-w-[1200px] flex-1 flex-col gap-5 px-4 py-6 sm:px-6">
+        <section
+          aria-label="Batch intake"
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIsDragging(true);
+          }}
+          onDragLeave={() => setIsDragging(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDragging(false);
+            void ingestFiles(e.dataTransfer.files);
+          }}
+          className={`flex flex-col items-start justify-between gap-4 rounded-[10px] border border-dashed px-5 py-5 sm:flex-row sm:items-center ${
+            isDragging
+              ? 'border-[var(--accent-fill)] bg-[var(--bg-hover)]'
+              : 'border-[var(--border-control)] bg-[var(--bg-surface)]'
+          } ${assets.length === 0 ? 'py-10' : 'py-4'}`}
+        >
+          <div className="min-w-0">
+            <p className="text-base font-medium text-[var(--ink-primary)]">
+              Drop images or videos to generate metadata
+            </p>
+            <p className="mt-1 text-xs text-[var(--ink-subtle)]">
+              Resized locally to {settings.previewMaxEdge}px JPEG before calling your API keys. Original files never leave your device.
+              {' '}
+              <span className="font-mono-tabular text-[var(--ink-muted)]">
+                JPG, PNG, WEBP, SVG, GIF, MP4, MOV, WEBM
+              </span>
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="inline-flex min-h-[44px] shrink-0 items-center gap-2 rounded-[6px] bg-[var(--accent-fill)] px-5 text-sm font-semibold text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
+          >
+            <UploadIcon className="h-4 w-4" />
+            Browse Files
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept="image/*,video/mp4,video/quicktime,video/webm"
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files) void ingestFiles(e.target.files);
+              e.target.value = '';
+            }}
+          />
+        </section>
+
+        <section
+          aria-label="Batch actions"
+          className="flex flex-col gap-3 border-y border-[var(--border-hairline)] py-3.5 lg:flex-row lg:items-center lg:justify-between"
+        >
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <p role="status" className="font-mono-tabular text-xs text-[var(--ink-muted)]">
+              {statusMessage}
+            </p>
+            {assets.length > 0 ? (
+              <p className="font-mono-tabular text-xs text-[var(--ink-subtle)]">
+                {doneCount} done / {queuedCount} queued
+                {errorCount > 0 ? (
+                  <span className="text-[var(--status-error)]"> / {errorCount} failed</span>
+                ) : null}
               </p>
-              <p className="mt-1 max-w-md text-xs text-[var(--ink-subtle)]">
-                Files stay on your device. Previews resize locally to {settings.previewMaxEdge}px JPEG before calling your API provider.
-              </p>
+            ) : null}
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={assets.length === 0}
+              onClick={handleClearBatch}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[6px] border border-[var(--border-control)] bg-[var(--bg-elevated)] px-3.5 text-sm text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+            >
+              <TrashIcon />
+              Clear
+            </button>
+
+            {isRunning ? (
               <button
                 type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="mt-4 inline-flex min-h-[44px] items-center gap-2 rounded-[6px] bg-[var(--accent-fill)] px-5 text-sm font-semibold text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
+                onClick={handleStop}
+                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[6px] border border-[var(--status-error)] bg-[var(--bg-elevated)] px-4 text-sm font-semibold text-[var(--status-error)] hover:bg-[var(--bg-hover)]"
               >
-                <UploadIcon className="h-4 w-4" />
-                Browse Files
+                <StopIcon />
+                Stop
               </button>
-              <p className="font-mono-tabular mt-3 text-xs text-[var(--ink-subtle)]">
-                JPG, PNG, WEBP, SVG, GIF, MP4, MOV, WEBM
-              </p>
-              <input
-                ref={fileInputRef}
-                type="file"
-                multiple
-                accept="image/*,video/mp4,video/quicktime,video/webm"
-                className="hidden"
-                onChange={(e) => {
-                  if (e.target.files) void ingestFiles(e.target.files);
-                  e.target.value = '';
-                }}
-              />
-            </div>
-
-            <div className="mt-4 flex flex-col gap-3 border-t border-[var(--border-hairline)] pt-4 xl:flex-row xl:items-center xl:justify-between">
-              <p role="status" className="font-mono-tabular text-xs text-[var(--ink-muted)]">
-                {statusMessage}
-              </p>
-              <div className="flex flex-wrap gap-2">
+            ) : (
+              <>
                 <button
                   type="button"
-                  disabled={assets.length === 0}
-                  onClick={handleClearBatch}
-                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-[6px] border border-[var(--border-control)] bg-[var(--bg-elevated)] px-3.5 text-sm text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
-                >
-                  <TrashIcon />
-                  Clear
-                </button>
-                {isRunning ? (
-                  <button
-                    type="button"
-                    onClick={handleStop}
-                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-[6px] border border-[var(--status-error)] bg-[var(--bg-elevated)] px-4 text-sm font-semibold text-[var(--status-error)] hover:bg-[var(--bg-hover)]"
-                  >
-                    <StopIcon />
-                    Stop
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={pendingCount === 0}
-                    onClick={handleGenerateAll}
-                    className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-[6px] px-4 text-sm font-semibold ${
-                      pendingCount > 0
-                        ? 'bg-[var(--accent-fill)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]'
-                        : 'border border-[var(--border-control)] bg-[var(--bg-elevated)] text-[var(--ink-subtle)]'
-                    }`}
-                  >
-                    <PlayIcon />
-                    Generate All{pendingCount > 0 ? ` (${pendingCount})` : ''}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  disabled={readyExportCount === 0}
-                  onClick={() => setCsvModalOpen(true)}
-                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-[6px] border border-[var(--border-control)] bg-[var(--bg-elevated)] px-3.5 text-sm text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
-                >
-                  <FileIcon />
-                  Preview CSV
-                </button>
-                <button
-                  type="button"
-                  disabled={readyExportCount === 0}
-                  onClick={handleQuickDownloadCsv}
-                  className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-[6px] px-3.5 text-sm font-semibold ${
-                    !isRunning && pendingCount === 0 && readyExportCount > 0
+                  disabled={queuedCount === 0}
+                  onClick={handleGenerateQueued}
+                  className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-[6px] px-4 text-sm font-semibold ${
+                    queuedCount > 0
                       ? 'bg-[var(--accent-fill)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]'
-                      : 'border border-[var(--border-control)] bg-[var(--bg-elevated)] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]'
+                      : 'border border-[var(--border-control)] bg-[var(--bg-elevated)] text-[var(--ink-subtle)]'
                   }`}
                 >
-                  <DownloadIcon />
-                  Download CSV
+                  <PlayIcon />
+                  Generate{queuedCount > 0 ? ` (${queuedCount})` : ''}
                 </button>
-              </div>
-            </div>
+                {errorCount > 0 ? (
+                  <button
+                    type="button"
+                    onClick={handleRetryFailed}
+                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[6px] border border-[var(--status-warning)] bg-[var(--bg-elevated)] px-3.5 text-sm font-semibold text-[var(--status-warning)] hover:bg-[var(--bg-hover)]"
+                  >
+                    <RefreshIcon />
+                    Retry Failed ({errorCount})
+                  </button>
+                ) : null}
+              </>
+            )}
+
+            <button
+              type="button"
+              disabled={readyExportCount === 0}
+              onClick={() => setCsvModalOpen(true)}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[6px] border border-[var(--border-control)] bg-[var(--bg-elevated)] px-3.5 text-sm text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+            >
+              <FileIcon />
+              Preview CSV
+            </button>
+
+            <button
+              type="button"
+              disabled={readyExportCount === 0}
+              onClick={handleQuickDownloadCsv}
+              className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-[6px] px-4 text-sm font-semibold ${
+                !isRunning && queuedCount === 0 && errorCount === 0 && readyExportCount > 0
+                  ? 'bg-[var(--accent-fill)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]'
+                  : 'border border-[var(--border-control)] bg-[var(--bg-elevated)] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]'
+              }`}
+            >
+              <DownloadIcon />
+              Download CSV
+            </button>
+          </div>
+        </section>
+
+        {assets.length > 0 ? (
+          <section aria-label="Batch queue" className="divide-y divide-[var(--border-hairline)]">
+            {assets.map((item) => (
+              <AssetRow
+                key={item.id}
+                item={item}
+                platform={settings.platform}
+                isRunning={isRunning}
+                onChange={updateAsset}
+                onRegenerate={handleRegenerateOne}
+                onRemove={handleRemoveAsset}
+              />
+            ))}
           </section>
+        ) : null}
+      </main>
 
-          {assets.length > 0 ? (
-            <section aria-label="Batch queue" className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-2 sm:px-5">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] py-3">
-                <h2 className="text-sm font-semibold text-[var(--ink-primary)]">
-                  Queue ({assets.length})
-                </h2>
-                <p className="font-mono-tabular text-xs text-[var(--ink-subtle)]">
-                  {readyExportCount} ready to export / {pendingCount} pending
-                </p>
-              </div>
-              {assets.map((item) => (
-                <AssetRow
-                  key={item.id}
-                  item={item}
-                  platform={settings.platform}
-                  isRunning={isRunning}
-                  onChange={updateAsset}
-                  onRegenerate={handleRegenerateOne}
-                  onRemove={handleRemoveAsset}
-                />
-              ))}
-            </section>
-          ) : null}
-        </main>
-
-        <footer className="border-t border-[var(--border-hairline)] px-4 py-3 text-xs text-[var(--ink-subtle)] sm:px-6 lg:px-8">
-          Runs locally in your browser. API keys stay in localStorage and are sent only to the endpoint you configure.
-        </footer>
-      </div>
+      <footer className="border-t border-[var(--border-hairline)] px-4 py-3 text-xs text-[var(--ink-subtle)] sm:px-6">
+        <div className="mx-auto w-full max-w-[1200px]">
+          Runs locally in your browser. API keys stay in localStorage and go only to the endpoint you configure.
+        </div>
+      </footer>
 
       <ApiKeysModal
         open={apiModalOpen}

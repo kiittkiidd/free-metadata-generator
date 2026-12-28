@@ -1,7 +1,8 @@
-import type { ApiKeyEntry, GenerationSettings } from '../types';
+import type { ApiKeyEntry, GenerationSettings, ProviderPresetId } from '../types';
 
 const KEYS_STORAGE_KEY = 'stockmeta.apiKeys.v1';
 const SETTINGS_STORAGE_KEY = 'stockmeta.settings.v1';
+const MODELS_CACHE_KEY = 'stockmeta.fetchedModels.v1';
 
 export const DEFAULT_SETTINGS: GenerationSettings = {
   platform: 'adobe',
@@ -62,6 +63,22 @@ export function loadSettings(): GenerationSettings {
 
 export function saveSettings(settings: GenerationSettings): void {
   localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+}
+
+export function loadFetchedModels(): Partial<Record<ProviderPresetId, string[]>> {
+  try {
+    const raw = localStorage.getItem(MODELS_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as Partial<Record<ProviderPresetId, string[]>>;
+  } catch {
+    return {};
+  }
+}
+
+export function saveFetchedModels(cache: Partial<Record<ProviderPresetId, string[]>>): void {
+  localStorage.setItem(MODELS_CACHE_KEY, JSON.stringify(cache));
 }
 
 export function maskApiKey(key: string): string {

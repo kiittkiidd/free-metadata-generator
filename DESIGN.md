@@ -1,16 +1,16 @@
 # DESIGN.md
 
-Direction for **StockMeta**, a local-first dark stock metadata generator inspired by matte obsidian gallery workspaces (requested by the owner as neutral dark, zero blue/purple).
+Direction for **StockMeta**, a local-first dark stock metadata workbench inspired by matte obsidian gallery spaces (neutral dark, zero blue/purple).
 
 ## Design Read
 
-Reading this as: a single-screen dark workspace tool for microstock contributors (Adobe Stock primary), in a matte monochrome obsidian studio style, dial `ENERGY 1 / RHYTHM 2 / MOTION 1`.
+Reading this as: a centered, full-width dark studio workbench for microstock contributors (Adobe Stock primary), with a top command bar, collapsible horizontal generation strip, and sleek intake bar (zero left sidebar, zero marketing hero), dial `ENERGY 1 / RHYTHM 2 / MOTION 1`.
 
 ## Dials
 
-- **ENERGY:** `1` (Calm, quiet matte studio so stock photos carry all the color)
-- **RHYTHM:** `2` (Fixed left configuration rail + open workspace canvas + structured queue rows)
-- **MOTION:** `1` (Hover, focus, and modal transitions only; zero looping animations)
+- **ENERGY:** `1` (Calm matte black/charcoal so uploaded photographs hold all visual color)
+- **RHYTHM:** `2` (Slim header + horizontal specs strip + compact intake bar + open proofing rows)
+- **MOTION:** `1` (Subtle `120ms` hover, focus, and panel transitions; zero infinite loops)
 
 ## Palette Tokens (`:root`)
 
@@ -44,35 +44,22 @@ Reading this as: a single-screen dark workspace tool for microstock contributors
 }
 ```
 
-Inspected from `cosmosin.io` via local Playwright (`#000000`/`#0A0A0A` base, `#141414` surface, `#1F1F1F` elevated, `#FAFAFA` primary ink, `#C4C4CC` body, `#A1A1A1` muted, crisp white CTA with dark text). Purple planet glow from `cosmosin.io` is intentionally omitted per owner preference ("bukan biru").
+## Layout Architecture (Original Top-Bar Proofing Workbench)
 
-### Verified Contrast (via `antislop-human/contrast-check.py`)
-
-- `#F2F1EE` on `#0C0C0C`: `17.32:1` (PASS)
-- `#F2F1EE` on `#141414`: `16.31:1` (PASS)
-- `#F2F1EE` on `#1C1C1C`: `15.09:1` (PASS)
-- `#A8A7A2` on `#141414`: `7.64:1` (PASS)
-- `#94938E` on `#141414`: `5.99:1` (PASS)
-- `#94938E` on `#1C1C1C`: `5.54:1` (PASS)
-- `#0C0C0C` on `#F2F1EE`: `17.32:1` (PASS)
-- `#666560` on `#141414`: `3.15:1` (PASS non-text 3:1)
-- `#6E6D68` on `#1C1C1C`: `3.29:1` (PASS non-text 3:1)
-- `#7AC49A` on `#141414`: `8.94:1` (PASS)
-- `#E2B567` on `#141414`: `9.68:1` (PASS)
-- `#E58A83` on `#141414`: `7.28:1` (PASS)
-- `#E6DFD3` focus ring on `#141414`: `13.91:1` (PASS)
+- **Top Command Header:** `StockMeta` wordmark, segmented export format switch (`Adobe Stock` | `General`), settings summary toggle (`50-90ch / 49kw / 2x`), and `API Keys` status button.
+- **Horizontal Specs Strip (collapsible):** Single open-width band directly under the header holding the 4 sliders (`Min Title`, `Max Title`, `Description`, `Keywords`) on row 1 and the 3 selects (`Content Type`, `Processing Speed`, `Local Preview Size`) on row 2. Collapses to one click during batch review.
+- **Compact Intake Bar & Batch Controls:** Slim full-width drop bar (`Browse Files` + drag-and-drop) paired with a clean command row separating **`Generate (N)`** (queued only) and **`Retry Failed (M)`** (errors only), plus `Clear`, `Preview CSV`, and `Download CSV`.
+- **API Keys Modal:** Top add-key band (collapsed/compact when keys exist) above a **full-width Stored Keys list** so every key row has comfortable horizontal space for an inline searchable **Model ID dropdown** (free models sorted first), **`Fetch`** button, **`Thinking Effort`**, **`Test`**, and **`Remove`**.
 
 ## Typography
 
-- **Sans (`--font-sans`):** `-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif`. Reason: zero external CDN/font requests (works offline and respects Helium privacy), crisp legibility on dense metadata forms.
-- **Mono (`--font-mono`):** `"SF Mono", ui-monospace, Menlo, Consolas, monospace`. Reason: strictly reserved for filenames, character/keyword counters (`64/200`, `49/49`), byte sizes, and raw CSV preview so tabular digits align cleanly.
+- **Sans (`--font-sans`):** `-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif`. Zero external CDN/font requests for offline speed and privacy.
+- **Mono (`--font-mono`):** `"SF Mono", ui-monospace, Menlo, Consolas, monospace`. Reserved strictly for filenames, byte reductions, tabular counters, model IDs, and CSV preview.
 
 ## Intentional Decisions (R-31)
 
-- **Why matte obsidian (`#0C0C0C` / `#141414`) with zero blue?** Explicitly requested by the owner; neutral dark lets uploaded stock photographs stand out with zero color cast.
-- **Why bone-white (`#F2F1EE`) primary buttons?** Gives unmistakable hierarchy against dark obsidian without falling into neon blue or purple gradients.
-- **Why a 3-segment single-screen layout?** Matches the owner's workflow directly: (1) API Keys modal from sidebar, (2) length/keyword/speed controls in sidebar, (3) batch dropzone, Generate All, and Download CSV in the main pane. No marketing hero, no fake stats, no donation banner.
-- **Why hairline dividers instead of nested cards?** Keeps the workspace calm and flat (`R-12`, `R-14`). Elevation shadow is used only on open modal dialogs.
-- **Why custom inline SVG icons (`16px`/`18px`, geometric strokes)?** Avoids generic AI sparkle/robot glyphs (`R-04`) and avoids importing a full icon library bundle.
-- **Identity motif:** Clean tabular counters in mono (`49/49`, `14.2 MB -> 62 KB`) and sharp bone-on-obsidian action buttons paired with flat hairline framing.
-- **Motion:** Subtle `120ms` color/opacity transitions on hover, focus, and modal backdrop only; wrapped in `prefers-reduced-motion: no-preference`. Zero infinite pulses.
+- **Why top-bar workbench instead of a left sidebar?** Keeps the layout distinct from FreeMetadata and gives wide horizontal space to image metadata proofing rows and stored API key model selectors.
+- **Why matte obsidian (`#080808` / `#121212`) with crisp `#FAFAFA` primary controls?** Explicitly requested by the owner for neutral dark photo proofing without blue/purple casts.
+- **Why separate `Generate` and `Retry Failed`?** Prevents accidentally mixing fresh queued items with failed items that need another pass after switching a model or waiting out a rate limit.
+- **Why free models sorted first?** Helps contributors pick working zero-cost vision models immediately when testing or replacing a dead model ID.
+- **Identity motif:** Tabular mono telemetry chips (`50-90ch / 49kw / 2x`, `41.0 KB -> 3.3 KB`, `55/200`, `8/49`) framed by hairline dividers and crisp monochrome buttons.

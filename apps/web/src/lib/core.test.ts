@@ -8,7 +8,7 @@ import {
 import { ApiKeyPool, parseRetryAfterMs } from './keyPool';
 import { parseMetadataResponse, sanitizeKeywords, sanitizeTitle } from './metadataEngine';
 import { DEFAULT_SETTINGS } from './storage';
-import { buildGeminiThinkingConfig } from './providers';
+import { buildGeminiThinkingConfig, isLikelyFreeModel, sortModelsFreeFirst } from './providers';
 import type { ApiKeyEntry, AssetItem } from '../types';
 
 function makeAsset(overrides: Partial<AssetItem> = {}): AssetItem {
@@ -183,5 +183,28 @@ describe('metadataEngine sanitization and parsing', () => {
     expect(buildGeminiThinkingConfig('gemini-3.5-flash-lite', 'low')).toEqual({ thinkingLevel: 'LOW' });
     expect(buildGeminiThinkingConfig('gemini-2.5-flash', 'none')).toEqual({ thinkingBudget: 0 });
     expect(buildGeminiThinkingConfig('gemini-2.5-flash', 'high')).toEqual({ thinkingBudget: 8192 });
+  });
+
+  it('sorts free models to the top for OpenRouter and Gemini', () => {
+    const orSorted = sortModelsFreeFirst('openrouter', [
+      'openai/gpt-4o-mini',
+      'qwen/qwen2.5-vl:free',
+      'anthropic/claude-sonnet',
+      'openrouter/free',
+    ]);
+    expect(orSorted[0]).toBe('openrouter/free');
+    expect(orSorted[1]).toBe('qwen/qwen2.5-vl:free');
+    expect(isLikelyFreeModel('openrouter', 'qwen/qwen2.5-vl:free')).toBe(true);
+    expect(isLikelyFreeModel('openrouter', 'openai/gpt-4o-mini')).toBe(false);
+
+    const gemSorted = sortModelsFreeFirst('gemini', [
+      'gemini-3.1-pro-preview',
+      'gemini-3.5-flash-lite',
+      'gemma-4-26b-a4b-it',
+      'gemini-3.1-flash-lite',
+    ]);
+    expect(gemSorted[0]).toBe('gemini-3.5-flash-lite');
+    expect(gemSorted[1]).toBe('gemini-3.1-flash-lite');
+    expect(gemSorted[2]).toBe('gemma-4-26b-a4b-it');
   });
 });

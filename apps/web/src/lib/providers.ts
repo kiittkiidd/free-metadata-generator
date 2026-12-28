@@ -2,7 +2,7 @@ import type { AdapterKind, ApiKeyEntry, ProviderPresetId, ThinkingEffort } from 
 import { parseRetryAfterMs } from './keyPool';
 
 export const THINKING_EFFORT_OPTIONS: readonly { value: ThinkingEffort; label: string }[] = [
-  { value: 'default', label: 'Default (provider auto)' },
+  { value: 'default', label: 'Default (auto)' },
   { value: 'none', label: 'None' },
   { value: 'minimal', label: 'Minimal' },
   { value: 'low', label: 'Low' },
@@ -294,7 +294,64 @@ export async function callVisionProvider(params: VisionCallParams): Promise<stri
   return text;
 }
 
+export function isLikelyFreeModel(provider: ProviderPresetId, modelId: string): boolean {
+  const lower = modelId.toLowerCase();
+  if (provider === 'openrouter') {
+    return lower === 'openrouter/free' || lower.endsWith(':free');
+  }
+  if (provider === 'gemini') {
+    return /flash-lite|gemma-4|gemma-3|flash-latest/.test(lower) && !/pro-preview|image|tts|audio/.test(lower);
+  }
+  if (provider === 'groq') {
+    return /llama-4-scout|llama-4-maverick/.test(lower);
+  }
+  if (provider === 'mistral') {
+    return /pixtral/.test(lower);
+  }
+  return false;
+}
+
+export function sortModelsFreeFirst(provider: ProviderPresetId, models: string[]): string[] {
+  const unique = [...new Set(models.map((m) => m.trim()).filter(Boolean))];
+  const priorityIndex = (id: string): number => {
+    const lower = id.toLowerCase();
+    if (provider === 'openrouter') {
+      if (lower === 'openrouter/free') return 0;
+      if (lower.endsWith(':free')) return 1;
+      return 2;
+    }
+    if (provider === 'gemini') {
+      if (lower === 'gemini-3.5-flash-lite') return 0;
+      if (lower === 'gemini-3.1-flash-lite') return 1;
+      if (lower === 'gemini-flash-lite-latest') return 2;
+      if (lower === 'gemini-3.5-flash') return 3;
+      if (isLikelyFreeModel('gemini', id)) return 4;
+      if (/flash/.test(lower)) return 5;
+      return 6;
+    }
+    if (provider === 'groq') {
+      if (lower.includes('llama-4-scout')) return 0;
+      if (lower.includes('llama-4-maverick')) return 1;
+      return 2;
+    }
+    if (provider === 'mistral') {
+      if (lower.includes('pixtral-12b')) return 0;
+      if (lower.includes('pixtral')) return 1;
+      return 2;
+    }
+    return 0;
+  };
+
+  return unique.sort((a, b) => {
+    const pa = priorityIndex(a);
+    const pb = priorityIndex(b);
+    if (pa !== pb) return pa - pb;
+    return a.localeCompare(b);
+  });
+}
+
 export async function fetchAvailableModels(params: {
+  provider: ProviderPresetId;
   adapter: AdapterKind;
   baseUrl: string;
   apiKey: string;
@@ -328,11 +385,11 @@ export async function fetchAvailableModels(params: {
         .map((m) => (m.name ?? '').replace(/^models\//, ''))
         .filter(Boolean)
         .filter((id) => !/(tts|transcribe|robotics|computer-use|lyria|deep-research|antigravity)/i.test(id));
-      const unique = [...new Set(models)].sort();
+      const sorted = sortModelsFreeFirst(params.provider, models);
       return {
         ok: true,
-        models: unique,
-        message: `Loaded ${unique.length} models.`,
+        models: sorted,
+        message: `Loaded ${sorted.length} models.`,
       };
     }
 
@@ -349,11 +406,11 @@ export async function fetchAvailableModels(params: {
     }
     const data = (await res.json()) as { data?: Array<{ id?: string }> };
     const models = (data.data ?? []).map((m) => m.id ?? '').filter(Boolean);
-    const unique = [...new Set(models)].sort();
+    const sorted = sortModelsFreeFirst(params.provider, models);
     return {
       ok: true,
-      models: unique,
-      message: `Loaded ${unique.length} models.`,
+      models: sorted,
+      message: `Loaded ${sorted.length} models.`,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Network or CORS error.';
