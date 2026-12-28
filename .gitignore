@@ -1,0 +1,21 @@
+# Dependencies & build
+node_modules/
+dist/
+*.local
+*.tsbuildinfo
+
+# Local Playwright browser binaries (project-scoped, never global)
+.playwright/
+test-results/
+playwright-report/
+.cache/
+
+# Temporary inspection outputs
+.tmp-inspect/
+
+# Local agent skills (keep machine/project-local, keep public repo slim)
+.agents/
+
+# OS / editor
+.DS_Store
+*.log

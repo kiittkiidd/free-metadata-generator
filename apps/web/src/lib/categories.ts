@@ -1,0 +1,37 @@
+export interface AdobeCategory {
+  id: number;
+  name: string;
+}
+
+export const ADOBE_CATEGORIES: readonly AdobeCategory[] = [
+  { id: 1, name: 'Animals' },
+  { id: 2, name: 'Buildings and Architecture' },
+  { id: 3, name: 'Business' },
+  { id: 4, name: 'Drinks' },
+  { id: 5, name: 'The Environment' },
+  { id: 6, name: 'States of Mind' },
+  { id: 7, name: 'Food' },
+  { id: 8, name: 'Graphic Resources' },
+  { id: 9, name: 'Hobbies and Leisure' },
+  { id: 10, name: 'Industry' },
+  { id: 11, name: 'Landscapes' },
+  { id: 12, name: 'Lifestyle' },
+  { id: 13, name: 'People' },
+  { id: 14, name: 'Plants and Flowers' },
+  { id: 15, name: 'Culture and Religion' },
+  { id: 16, name: 'Science' },
+  { id: 17, name: 'Social Issues' },
+  { id: 18, name: 'Sports' },
+  { id: 19, name: 'Technology' },
+  { id: 20, name: 'Transport' },
+  { id: 21, name: 'Travel' },
+];
+
+export function isValidAdobeCategory(value: number | null): value is number {
+  return value !== null && Number.isInteger(value) && value >= 1 && value <= 21;
+}
+
+export function getAdobeCategoryName(id: number | null): string {
+  if (!isValidAdobeCategory(id)) return 'Unassigned';
+  return ADOBE_CATEGORIES.find((cat) => cat.id === id)?.name ?? 'Unassigned';
+}
