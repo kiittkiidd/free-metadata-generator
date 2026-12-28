@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildCsvChunks,
   escapeCsvCell,
+  formatCsvFilenameBase,
   formatReleasesValue,
   validateAssetsForCsv,
 } from './csv';
@@ -10,11 +11,14 @@ import { parseMetadataResponse, sanitizeKeywords, sanitizeTitle } from './metada
 import { DEFAULT_SETTINGS } from './storage';
 import {
   buildGeminiThinkingConfig,
+  callVisionProvider,
   extractRateLimitSnapshot,
+  extractRetryAfterMsFromMessage,
   filterAndMapVisionModels,
   formatRateLimitSummary,
   isLikelyFreeModel,
   isModelIncompatibleError,
+  ProviderRequestError,
   sortModelsFreeFirst,
 } from './providers';
 import { sortAssetsFailedFirst } from './assetOrder';
@@ -113,6 +117,15 @@ describe('Adobe Stock CSV export', () => {
     const general = buildCsvChunks([asset], 'general', false)[0];
     expect(general.content.startsWith('Filename,Title,Description,Keywords,Category,Releases')).toBe(true);
     expect(general.content).toContain('Calm ocean waves reflecting golden light at sunset.');
+  });
+
+  it('formats CSV filenames with local date and time', () => {
+    const fixed = new Date(2026, 11, 28, 12, 50, 0);
+    expect(formatCsvFilenameBase('adobe', fixed)).toBe('28-12-26-12.50-adop');
+    expect(formatCsvFilenameBase('general', fixed)).toBe('28-12-26-12.50-gen');
+    expect(buildCsvChunks([makeAsset()], 'adobe', false, fixed)[0].name).toBe(
+      '28-12-26-12.50-adop.csv',
+    );
   });
 });
 
@@ -315,6 +328,57 @@ describe('metadataEngine sanitization and parsing', () => {
       2000,
     );
     expect(formatRateLimitSummary(groqRl)).toBe('ITPM 6014/7000');
+  });
+
+  it('parses retry-after durations from provider error messages', () => {
+    expect(extractRetryAfterMsFromMessage('Please try again in 11.897142857s.')).toBe(12_398);
+    expect(extractRetryAfterMsFromMessage('Please try again in 500ms.')).toBe(1_000);
+    expect(extractRetryAfterMsFromMessage('Please try again in 2m.')).toBe(120_000);
+    expect(extractRetryAfterMsFromMessage('Rate limit exceeded')).toBeUndefined();
+  });
+
+  it('uses short cooldown on request timeout and aborts hung fetches', async () => {
+    const pool = new ApiKeyPool([makeKey('t1')]);
+    pool.markFailure('t1', {
+      statusCode: 504,
+      isTimeout: true,
+      message: 'Request timed out',
+    }, 10_000);
+    const snap = pool.snapshot()[0];
+    expect(snap.status).toBe('cooldown');
+    expect(snap.cooldownUntil).toBe(13_000);
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = ((_url: unknown, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      })) as typeof fetch;
+
+    try {
+      await expect(
+        callVisionProvider({
+          key: {
+            ...makeKey('t1'),
+            adapter: 'openai-compatible',
+            provider: 'groq',
+            baseUrl: 'https://api.groq.com/openai/v1',
+          },
+          prompt: 'test',
+          imageBase64: 'AA==',
+          imageMime: 'image/jpeg',
+          expectJson: true,
+          timeoutMs: 40,
+        }),
+      ).rejects.toMatchObject({
+        name: 'ProviderRequestError',
+        isTimeout: true,
+        statusCode: 504,
+      } satisfies Partial<ProviderRequestError>);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });
 

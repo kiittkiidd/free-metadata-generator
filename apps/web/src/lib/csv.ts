@@ -128,17 +128,28 @@ function serializeRow(item: AssetItem, platform: CsvPlatform): string {
   ].join(',');
 }
 
+export function formatCsvFilenameBase(platform: CsvPlatform, now = new Date()): string {
+  const dd = String(now.getDate()).padStart(2, '0');
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const yy = String(now.getFullYear()).slice(-2);
+  const hh = String(now.getHours()).padStart(2, '0');
+  const min = String(now.getMinutes()).padStart(2, '0');
+  const tag = platform === 'adobe' ? 'adop' : 'gen';
+  return `${dd}-${mm}-${yy}-${hh}.${min}-${tag}`;
+}
+
 export function buildCsvChunks(
   assets: AssetItem[],
   platform: CsvPlatform,
   useBom = false,
+  now = new Date(),
 ): CsvExportChunk[] {
   const header =
     platform === 'adobe'
       ? 'Filename,Title,Keywords,Category,Releases'
       : 'Filename,Title,Description,Keywords,Category,Releases';
   const bom = useBom ? '\uFEFF' : '';
-  const prefix = platform === 'adobe' ? 'adobe_stock' : 'stock_metadata';
+  const prefix = formatCsvFilenameBase(platform, now);
 
   const maxRows = platform === 'adobe' ? ADOBE_MAX_ROWS : Number.MAX_SAFE_INTEGER;
   const maxBytes = platform === 'adobe' ? ADOBE_MAX_BYTES : Number.MAX_SAFE_INTEGER;
@@ -172,7 +183,7 @@ export function buildCsvChunks(
   return chunks.map((chunk, idx) => {
     const content = `${bom}${[header, ...chunk.rows].join('\n')}`;
     const name =
-      chunks.length === 1 ? `${prefix}.csv` : `${prefix}_part${idx + 1}.csv`;
+      chunks.length === 1 ? `${prefix}.csv` : `${prefix}-part${idx + 1}.csv`;
     return {
       name,
       content,

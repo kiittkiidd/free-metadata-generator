@@ -157,11 +157,20 @@ export function App() {
     const prompt = buildMetadataPrompt(currentSettings);
     const triedKeys = new Set<string>();
 
-    updateAsset(item.id, { status: 'processing', error: null });
+    updateAsset(item.id, {
+      status: 'processing',
+      error: null,
+      processingStartedAt: Date.now(),
+      processingNote: 'Waiting for key...',
+    });
 
     for (let attempt = 0; attempt < MAX_KEY_FAILOVERS; attempt++) {
       if (signal.aborted) {
-        updateAsset(item.id, { status: 'queued' });
+        updateAsset(item.id, {
+          status: 'queued',
+          processingStartedAt: null,
+          processingNote: null,
+        });
         return;
       }
 
@@ -169,14 +178,23 @@ export function App() {
       if (!selected) {
         const waitMs = poolRef.current.getNextWaitMs();
         if (waitMs !== null && waitMs > 0 && waitMs <= 60_000) {
-          setStatusMessage(`All active keys cooling down. Waiting ${Math.ceil(waitMs / 1000)}s...`);
-          await waitWithAbort(waitMs, signal);
+          await waitWithAbort(waitMs, signal, (remainingSec) => {
+            updateAsset(item.id, { processingNote: `Cooling down (${remainingSec}s)` });
+            setStatusMessage(`All active keys cooling down. Retrying in ${remainingSec}s...`);
+          });
           if (signal.aborted) {
-            updateAsset(item.id, { status: 'queued' });
+            updateAsset(item.id, {
+              status: 'queued',
+              processingStartedAt: null,
+              processingNote: null,
+            });
             return;
           }
           triedKeys.clear();
           selected = poolRef.current.acquireNext();
+          if (selected) {
+            setStatusMessage(`Retrying via ${selected.label}...`);
+          }
         }
       }
 
@@ -184,11 +202,18 @@ export function App() {
         updateAsset(item.id, {
           status: 'error',
           error: 'No healthy API keys available. Open API Keys to switch model or test keys.',
+          processingStartedAt: null,
+          processingNote: null,
         });
         return;
       }
 
       triedKeys.add(selected.id);
+      updateAsset(item.id, {
+        processingStartedAt: Date.now(),
+        processingNote:
+          attempt > 0 ? `Retry #${attempt} via ${selected.label}` : `via ${selected.label}`,
+      });
       try {
         let latestRateLimit = null;
         const rawText = await callVisionProvider({
@@ -216,11 +241,17 @@ export function App() {
           category: parsed.category,
           usedKeyLabel: selected.label,
           error: null,
+          processingStartedAt: null,
+          processingNote: null,
         });
         return;
       } catch (err) {
         if (signal.aborted) {
-          updateAsset(item.id, { status: 'queued' });
+          updateAsset(item.id, {
+            status: 'queued',
+            processingStartedAt: null,
+            processingNote: null,
+          });
           return;
         }
 
@@ -228,18 +259,21 @@ export function App() {
         const statusCode = providerErr?.statusCode;
         const retryAfterMs = providerErr?.retryAfterMs;
         const noVision = providerErr?.isModelIncompatible === true;
+        const isTimeout = providerErr?.isTimeout === true;
         const message = err instanceof Error ? err.message : 'Request failed.';
         poolRef.current.markFailure(selected.id, {
           statusCode,
           retryAfterMs,
           message,
           noVision,
+          isTimeout,
           rateLimit: providerErr?.rateLimit,
         });
         setKeys(poolRef.current.snapshot());
 
         const retryable =
           noVision ||
+          isTimeout ||
           statusCode === 429 ||
           (statusCode !== undefined && statusCode >= 500) ||
           statusCode === 401 ||
@@ -249,6 +283,8 @@ export function App() {
             status: 'error',
             error: `${selected.label}: ${message}`,
             usedKeyLabel: selected.label,
+            processingStartedAt: null,
+            processingNote: null,
           });
           return;
         }
@@ -303,10 +339,9 @@ export function App() {
       if (failedTargets.length > 0 && hasUsableOrCooling) {
         const cooldownMs = poolRef.current.getNextWaitMs();
         const waitMs = cooldownMs !== null && cooldownMs > 0 ? Math.min(cooldownMs, 60_000) : 3_000;
-        setStatusMessage(
-          `Auto-retrying ${failedTargets.length} failed item(s) in ${Math.ceil(waitMs / 1000)}s...`,
-        );
-        await waitWithAbort(waitMs, controller.signal);
+        await waitWithAbort(waitMs, controller.signal, (remainingSec) => {
+          setStatusMessage(`Auto-retrying ${failedTargets.length} failed item(s) in ${remainingSec}s...`);
+        });
 
         if (!controller.signal.aborted) {
           const retryTargets = assetsRef.current.filter((a) => a.status === 'error');
@@ -713,16 +748,34 @@ export function App() {
   );
 }
 
-function waitWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+function waitWithAbort(
+  ms: number,
+  signal: AbortSignal,
+  onTick?: (remainingSec: number) => void,
+): Promise<void> {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    signal.addEventListener(
-      'abort',
-      () => {
-        clearTimeout(timer);
-        resolve();
-      },
-      { once: true },
-    );
+    const endAt = Date.now() + ms;
+    let tickTimer: ReturnType<typeof setInterval> | null = null;
+
+    const finish = () => {
+      clearTimeout(timer);
+      if (tickTimer) clearInterval(tickTimer);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+
+    const emitTick = () => {
+      if (!onTick) return;
+      const remainingSec = Math.max(0, Math.ceil((endAt - Date.now()) / 1000));
+      if (remainingSec > 0) onTick(remainingSec);
+    };
+
+    emitTick();
+    if (onTick && ms >= 1_000) {
+      tickTimer = setInterval(emitTick, 1_000);
+    }
+
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener('abort', finish, { once: true });
   });
 }

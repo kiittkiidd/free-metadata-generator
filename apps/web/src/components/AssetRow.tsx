@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { AssetItem, CsvPlatform } from '../types';
 import { ADOBE_CATEGORIES } from '../lib/categories';
 import { ADOBE_MAX_FILENAME, ADOBE_MAX_KEYWORDS, ADOBE_MAX_TITLE, ADOBE_SOFT_TITLE } from '../lib/csv';
@@ -24,6 +24,20 @@ export function AssetRow({
 }: AssetRowProps) {
   const [kwInput, setKwInput] = useState('');
   const [showDesc, setShowDesc] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  useEffect(() => {
+    if (item.status !== 'processing' || !item.processingStartedAt) {
+      setElapsedSec(0);
+      return;
+    }
+    const update = () => {
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - item.processingStartedAt!) / 1000)));
+    };
+    update();
+    const timer = setInterval(update, 1000);
+    return () => clearInterval(timer);
+  }, [item.status, item.processingStartedAt]);
 
   const statusTone =
     item.status === 'done'
@@ -34,11 +48,18 @@ export function AssetRow({
           ? 'text-[var(--status-warning)]'
           : 'text-[var(--ink-subtle)]';
 
+  const isCoolingDown =
+    item.status === 'processing' && item.processingNote?.startsWith('Cooling down');
+
   const statusLabel =
     item.status === 'done'
       ? 'Done'
       : item.status === 'processing'
-        ? 'Generating'
+        ? isCoolingDown
+          ? item.processingNote!
+          : elapsedSec >= 1
+            ? `Generating (${elapsedSec}s)`
+            : 'Generating'
         : item.status === 'compressing'
           ? 'Compressing'
           : item.status === 'unsupported'
@@ -120,7 +141,11 @@ export function AssetRow({
               <span className={`font-mono-tabular text-xs font-medium ${statusTone}`}>
                 {statusLabel}
               </span>
-              {item.usedKeyLabel ? (
+              {item.status === 'processing' && item.processingNote && !isCoolingDown ? (
+                <span className="font-mono-tabular text-xs text-[var(--ink-subtle)]">
+                  {item.processingNote}
+                </span>
+              ) : item.status !== 'processing' && item.usedKeyLabel ? (
                 <span className="font-mono-tabular text-xs text-[var(--ink-subtle)]">
                   via {item.usedKeyLabel}
                 </span>

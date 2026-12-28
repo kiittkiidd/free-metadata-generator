@@ -119,10 +119,13 @@ export function getProviderPreset(id: ProviderPresetId): ProviderPreset {
   return PROVIDER_PRESETS.find((p) => p.id === id) ?? PROVIDER_PRESETS[0];
 }
 
+export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+
 export class ProviderRequestError extends Error {
   statusCode?: number;
   retryAfterMs?: number;
   isModelIncompatible?: boolean;
+  isTimeout?: boolean;
   rateLimit?: RateLimitSnapshot | null;
 
   constructor(
@@ -131,6 +134,7 @@ export class ProviderRequestError extends Error {
       statusCode?: number;
       retryAfterMs?: number;
       isModelIncompatible?: boolean;
+      isTimeout?: boolean;
       rateLimit?: RateLimitSnapshot | null;
     },
   ) {
@@ -139,8 +143,50 @@ export class ProviderRequestError extends Error {
     this.statusCode = opts?.statusCode;
     this.retryAfterMs = opts?.retryAfterMs;
     this.isModelIncompatible = opts?.isModelIncompatible;
+    this.isTimeout = opts?.isTimeout;
     this.rateLimit = opts?.rateLimit;
   }
+}
+
+export function extractRetryAfterMsFromMessage(message: string): number | undefined {
+  const match = message.match(/try again in\s+(\d+(?:\.\d+)?)\s*(ms|s|m)\b/i);
+  if (!match) return undefined;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value) || value <= 0) return undefined;
+  const unit = match[2].toLowerCase();
+  const rawMs = unit === 'm' ? value * 60_000 : unit === 'ms' ? value : value * 1000;
+  return Math.min(Math.max(Math.ceil(rawMs) + 500, 1_000), 120_000);
+}
+
+function createRequestSignal(outerSignal: AbortSignal | undefined, timeoutMs: number) {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onOuterAbort = () => {
+    controller.abort(outerSignal?.reason);
+  };
+
+  if (outerSignal) {
+    if (outerSignal.aborted) {
+      controller.abort(outerSignal.reason);
+    } else {
+      outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  return {
+    signal: controller.signal,
+    isTimedOut: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort);
+    },
+  };
 }
 
 export function isModelIncompatibleError(statusCode: number | undefined, message: string): boolean {
@@ -263,6 +309,7 @@ export interface VisionCallParams {
   imageMime: string;
   expectJson: boolean;
   signal?: AbortSignal;
+  timeoutMs?: number;
   onRateLimit?: (snapshot: RateLimitSnapshot) => void;
 }
 
@@ -287,7 +334,16 @@ export function buildGeminiThinkingConfig(
 }
 
 export async function callVisionProvider(params: VisionCallParams): Promise<string> {
-  const { key, prompt, imageBase64, imageMime, expectJson, signal, onRateLimit } = params;
+  const {
+    key,
+    prompt,
+    imageBase64,
+    imageMime,
+    expectJson,
+    signal,
+    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    onRateLimit,
+  } = params;
   const baseUrl = normalizeBaseUrl(key.baseUrl);
   const model = key.model.trim();
 
@@ -295,35 +351,116 @@ export async function callVisionProvider(params: VisionCallParams): Promise<stri
     throw new ProviderRequestError('Base URL and model are required.');
   }
 
-  if (key.adapter === 'gemini-native') {
-    const endpoint = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key.apiKey.trim())}`;
-    const thinkingConfig = buildGeminiThinkingConfig(model, key.thinkingEffort);
-    const body = {
-      contents: [
-        {
-          parts: [
-            { text: prompt },
-            {
-              inline_data: {
-                mime_type: imageMime,
-                data: imageBase64,
+  const reqSignal = createRequestSignal(signal, timeoutMs);
+  const timeoutSec = Math.max(1, Math.round(timeoutMs / 1000));
+
+  try {
+    if (key.adapter === 'gemini-native') {
+      const endpoint = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key.apiKey.trim())}`;
+      const thinkingConfig = buildGeminiThinkingConfig(model, key.thinkingEffort);
+      const body = {
+        contents: [
+          {
+            parts: [
+              { text: prompt },
+              {
+                inline_data: {
+                  mime_type: imageMime,
+                  data: imageBase64,
+                },
               },
+            ],
+          },
+        ],
+        generationConfig: {
+          temperature: 0.3,
+          ...(expectJson ? { responseMimeType: 'application/json' } : {}),
+          ...(thinkingConfig ? { thinkingConfig } : {}),
+        },
+      };
+
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: reqSignal.signal,
+      });
+
+      const headerLimit = extractRateLimitSnapshot(res.headers);
+      if (headerLimit && onRateLimit) onRateLimit(headerLimit);
+
+      if (!res.ok) {
+        const errText = await res.text();
+        const rawMsg = extractApiErrorMessage(errText, res.status);
+        const isModelIncompatible = isModelIncompatibleError(res.status, rawMsg);
+        const rateLimit = extractRateLimitSnapshot(res.headers, rawMsg);
+        throw new ProviderRequestError(
+          isModelIncompatible
+            ? `Model "${model}" only accepts text, not images. Switch to a vision model.`
+            : rawMsg,
+          {
+            statusCode: res.status,
+            retryAfterMs:
+              parseRetryAfterMs(res.headers.get('retry-after')) ??
+              extractRetryAfterMsFromMessage(rawMsg),
+            isModelIncompatible,
+            rateLimit,
+          },
+        );
+      }
+
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('').trim();
+      if (!text) {
+        throw new ProviderRequestError('Gemini returned an empty response.');
+      }
+      return text;
+    }
+
+    const endpoint = baseUrl.endsWith('/chat/completions')
+      ? baseUrl
+      : `${baseUrl}/chat/completions`;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (key.apiKey.trim()) {
+      headers.Authorization = `Bearer ${key.apiKey.trim()}`;
+    }
+    if (key.provider === 'openrouter') {
+      headers['X-Title'] = 'StockMeta';
+    }
+
+    const payload: Record<string, unknown> = {
+      model,
+      temperature: 0.3,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: prompt },
+            {
+              type: 'image_url',
+              image_url: { url: `data:${imageMime};base64,${imageBase64}` },
             },
           ],
         },
       ],
-      generationConfig: {
-        temperature: 0.3,
-        ...(expectJson ? { responseMimeType: 'application/json' } : {}),
-        ...(thinkingConfig ? { thinkingConfig } : {}),
-      },
     };
+
+    if (expectJson && key.provider !== 'custom') {
+      payload.response_format = { type: 'json_object' };
+    }
+    if (key.thinkingEffort && key.thinkingEffort !== 'default') {
+      payload.reasoning_effort = key.thinkingEffort;
+    }
 
     const res = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal,
+      headers,
+      body: JSON.stringify(payload),
+      signal: reqSignal.signal,
     });
 
     const headerLimit = extractRateLimitSnapshot(res.headers);
@@ -340,7 +477,9 @@ export async function callVisionProvider(params: VisionCallParams): Promise<stri
           : rawMsg,
         {
           statusCode: res.status,
-          retryAfterMs: parseRetryAfterMs(res.headers.get('retry-after')),
+          retryAfterMs:
+            parseRetryAfterMs(res.headers.get('retry-after')) ??
+            extractRetryAfterMsFromMessage(rawMsg),
           isModelIncompatible,
           rateLimit,
         },
@@ -348,92 +487,28 @@ export async function callVisionProvider(params: VisionCallParams): Promise<stri
     }
 
     const data = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      choices?: Array<{ message?: { content?: string | Array<{ text?: string }> } }>;
     };
-    const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('').trim();
+    const content = data.choices?.[0]?.message?.content;
+    const text = Array.isArray(content)
+      ? content.map((part) => part.text ?? '').join('').trim()
+      : (content ?? '').trim();
+
     if (!text) {
-      throw new ProviderRequestError('Gemini returned an empty response.');
+      throw new ProviderRequestError('Provider returned an empty response.');
     }
     return text;
+  } catch (err) {
+    if (reqSignal.isTimedOut()) {
+      throw new ProviderRequestError(
+        `Request timed out after ${timeoutSec}s (slow or hung upstream).`,
+        { statusCode: 504, isTimeout: true },
+      );
+    }
+    throw err;
+  } finally {
+    reqSignal.cleanup();
   }
-
-  const endpoint = baseUrl.endsWith('/chat/completions')
-    ? baseUrl
-    : `${baseUrl}/chat/completions`;
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  if (key.apiKey.trim()) {
-    headers.Authorization = `Bearer ${key.apiKey.trim()}`;
-  }
-  if (key.provider === 'openrouter') {
-    headers['X-Title'] = 'StockMeta';
-  }
-
-  const payload: Record<string, unknown> = {
-    model,
-    temperature: 0.3,
-    messages: [
-      {
-        role: 'user',
-        content: [
-          { type: 'text', text: prompt },
-          {
-            type: 'image_url',
-            image_url: { url: `data:${imageMime};base64,${imageBase64}` },
-          },
-        ],
-      },
-    ],
-  };
-
-  if (expectJson && key.provider !== 'custom') {
-    payload.response_format = { type: 'json_object' };
-  }
-  if (key.thinkingEffort && key.thinkingEffort !== 'default') {
-    payload.reasoning_effort = key.thinkingEffort;
-  }
-
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
-    signal,
-  });
-
-  const headerLimit = extractRateLimitSnapshot(res.headers);
-  if (headerLimit && onRateLimit) onRateLimit(headerLimit);
-
-  if (!res.ok) {
-    const errText = await res.text();
-    const rawMsg = extractApiErrorMessage(errText, res.status);
-    const isModelIncompatible = isModelIncompatibleError(res.status, rawMsg);
-    const rateLimit = extractRateLimitSnapshot(res.headers, rawMsg);
-    throw new ProviderRequestError(
-      isModelIncompatible
-        ? `Model "${model}" only accepts text, not images. Switch to a vision model.`
-        : rawMsg,
-      {
-        statusCode: res.status,
-        retryAfterMs: parseRetryAfterMs(res.headers.get('retry-after')),
-        isModelIncompatible,
-        rateLimit,
-      },
-    );
-  }
-
-  const data = (await res.json()) as {
-    choices?: Array<{ message?: { content?: string | Array<{ text?: string }> } }>;
-  };
-  const content = data.choices?.[0]?.message?.content;
-  const text = Array.isArray(content)
-    ? content.map((part) => part.text ?? '').join('').trim()
-    : (content ?? '').trim();
-
-  if (!text) {
-    throw new ProviderRequestError('Provider returned an empty response.');
-  }
-  return text;
 }
 
 export function isLikelyFreeModel(provider: ProviderPresetId, modelId: string): boolean {

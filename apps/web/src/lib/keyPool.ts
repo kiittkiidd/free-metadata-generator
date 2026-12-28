@@ -5,11 +5,13 @@ export interface KeyFailureInfo {
   retryAfterMs?: number;
   message: string;
   noVision?: boolean;
+  isTimeout?: boolean;
   rateLimit?: RateLimitSnapshot | null;
 }
 
-const DEFAULT_COOLDOWN_MS = 45_000;
+const DEFAULT_COOLDOWN_MS = 20_000;
 const SERVER_ERROR_COOLDOWN_MS = 10_000;
+const TIMEOUT_COOLDOWN_MS = 3_000;
 
 export class ApiKeyPool {
   private entries: ApiKeyEntry[];
@@ -151,6 +153,12 @@ export class ApiKeyPool {
     if (failure.statusCode === 429) {
       entry.status = 'cooldown';
       entry.cooldownUntil = now + (failure.retryAfterMs ?? DEFAULT_COOLDOWN_MS);
+      return;
+    }
+
+    if (failure.isTimeout) {
+      entry.status = 'cooldown';
+      entry.cooldownUntil = now + TIMEOUT_COOLDOWN_MS;
       return;
     }
 

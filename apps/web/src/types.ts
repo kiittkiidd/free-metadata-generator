@@ -88,6 +88,8 @@ export interface AssetItem {
   status: AssetStatus;
   error: string | null;
   usedKeyLabel: string | null;
+  processingStartedAt?: number | null;
+  processingNote?: string | null;
   title: string;
   description: string;
   keywords: string[];
